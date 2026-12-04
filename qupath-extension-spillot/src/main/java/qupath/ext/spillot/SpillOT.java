@@ -744,7 +744,8 @@ public final class SpillOT {
         return "";
     }
 
-    private static final List<String> RUNNER_FILES = List.of("SpillOT.py", "SpillOTMemory.py", "SpillOTNative.cu");
+    private static final List<String> RUNNER_FILES = List.of(
+            "SpillOT.py", "SpillOTMemory.py", "SpillOTNative.cu", "SpillOTMetal.mm");
 
     /** Copy the bundled backend files to a temporary folder and return the memory-aware runner. */
     static Path extractRunner() throws IOException {

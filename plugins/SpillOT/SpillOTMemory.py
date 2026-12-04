@@ -44,51 +44,74 @@ DEFAULT_BACKEND = Path(__file__).resolve().with_name("SpillOT.py")
 _WORKER_BACKEND = None
 MIB = 1024 * 1024
 
-def load_native_library(cancel):
+def _native_build():
+    source = Path(__file__).with_name("SpillOTNative.cu")
+    if sys.platform == "darwin":
+        selected = subprocess.run(["/usr/bin/xcode-select", "-p"], capture_output=True, timeout=5)
+        if selected.returncode:
+            return None
+        xcrun = ["/usr/bin/xcrun", "--sdk", "macosx"]
+        compiler = subprocess.check_output([*xcrun, "--find", "clang++"], text=True,
+                                           stderr=subprocess.DEVNULL, timeout=10).strip()
+        sdk = subprocess.check_output([*xcrun, "--show-sdk-path"], text=True,
+                                      stderr=subprocess.DEVNULL, timeout=10).strip()
+        metal = source.with_name("SpillOTMetal.mm")
+        flags = ["-O3", "-std=c++14", "-dynamiclib", "-fobjc-arc", "-fno-fast-math",
+                 "-ffp-contract=off", "-DSPILLOT_HOST_ONLY", "-isysroot", sdk, "-arch", os.uname().machine]
+        arguments = ["-x", "c++", str(source), "-x", "objective-c++", str(metal),
+                     "-framework", "Metal", "-framework", "Foundation"]
+        return compiler, flags, [source, metal], arguments, ".dylib", os.uname()[2:5]
     if sys.platform not in ("linux", "win32"):
         return None
     windows = os.name == "nt"
+    driver = ctypes.WinDLL("nvcuda.dll") if windows else ctypes.CDLL("libcuda.so.1")
+    dev = ctypes.c_int()
+    major, minor = ctypes.c_int(), ctypes.c_int()
+    if (driver.cuInit(0) or driver.cuDeviceGet(ctypes.byref(dev), 0)
+            or driver.cuDeviceGetAttribute(ctypes.byref(major), 75, dev)
+            or driver.cuDeviceGetAttribute(ctypes.byref(minor), 76, dev)):
+        return None
+    capability = 10 * major.value + minor.value
+    compiler = shutil.which("nvcc")
+    if not compiler:
+        toolkit = os.environ.get("CUDA_PATH") or os.environ.get("CUDA_HOME") or "/usr/local/cuda"
+        compiler = shutil.which("nvcc", path=str(Path(toolkit) / "bin"))
+    if not compiler:
+        return None
+    flags = ["-O3", "-std=c++14", "--shared", "--fmad=false", "--prec-div=true", "--ftz=false"]
+    if not windows:
+        flags.extend(["-Xcompiler", "-fPIC,-pthread,-ffp-contract=off"])
+    return compiler, flags, [source], [str(source)], ".dll" if windows else ".so", capability
+
+
+def load_native_library(cancel):
     try:
-        driver = ctypes.WinDLL("nvcuda.dll") if windows else ctypes.CDLL("libcuda.so.1")
-        dev = ctypes.c_int()
-        major, minor = ctypes.c_int(), ctypes.c_int()
-        if (driver.cuInit(0) or driver.cuDeviceGet(ctypes.byref(dev), 0)
-                or driver.cuDeviceGetAttribute(ctypes.byref(major), 75, dev)
-                or driver.cuDeviceGetAttribute(ctypes.byref(minor), 76, dev)):
+        build = _native_build()
+        if build is None:
             return None
-        capability = 10 * major.value + minor.value
-        compiler = shutil.which("nvcc")
-        if not compiler:
-            toolkit = os.environ.get("CUDA_PATH") or os.environ.get("CUDA_HOME") or "/usr/local/cuda"
-            compiler = shutil.which("nvcc", path=str(Path(toolkit) / "bin"))
-        if not compiler:
-            return None
-        source = Path(__file__).with_name("SpillOTNative.cu")
-        cache_root = os.environ.get("LOCALAPPDATA" if windows else "XDG_CACHE_HOME")
+        compiler, flags, sources, arguments, suffix, device = build
+        cache_root = os.environ.get("LOCALAPPDATA" if os.name == "nt" else "XDG_CACHE_HOME")
         cache = (Path(cache_root) if cache_root else Path.home() / ".cache") / "SpillOT"
         cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-        flags = ["-O3", "-std=c++14", "--shared", "--fmad=false", "--prec-div=true",
-                 "--ftz=false"]
-        if not windows:
-            flags.extend(["-Xcompiler", "-fPIC,-pthread,-ffp-contract=off"])
-        key = hashlib.sha256(source.read_bytes())
-        key.update(repr((compiler, Path(compiler).stat().st_mtime_ns, capability,
-                         sys.platform, flags)).encode())
-        library = cache / (key.hexdigest() + (".dll" if windows else ".so"))
+        key = hashlib.sha256()
+        for source in sources:
+            key.update(source.read_bytes())
+        key.update(repr((compiler, Path(compiler).stat().st_mtime_ns, device, sys.platform, flags)).encode())
+        library = cache / (key.hexdigest() + suffix)
         if not library.is_file():
             cancel()
-            listed = subprocess.run([compiler, "--list-gpu-arch"], capture_output=True,
-                                    text=True, timeout=15)
-            arches = [int(line[8:]) for line in listed.stdout.split()
-                      if line.startswith("compute_") and line[8:].isdigit()]
-            arch = max((a for a in arches if a <= capability), default=0)
-            if not arch:
-                return None
-            target = f"arch=compute_{arch},code=[sm_{arch},compute_{arch}]"
+            if sys.platform != "darwin":
+                listed = subprocess.run([compiler, "--list-gpu-arch"], capture_output=True,
+                                        text=True, timeout=15)
+                arches = [int(line[8:]) for line in listed.stdout.split()
+                          if line.startswith("compute_") and line[8:].isdigit()]
+                arch = max((a for a in arches if a <= device), default=0)
+                if not arch:
+                    return None
+                arguments = ["-gencode", f"arch=compute_{arch},code=[sm_{arch},compute_{arch}]", *arguments]
             with tempfile.TemporaryDirectory(dir=cache) as temporary:
                 output = Path(temporary) / library.name
-                with subprocess.Popen([compiler, *flags, "-gencode", target, str(source),
-                                       "-o", str(output)], cwd=temporary,
+                with subprocess.Popen([compiler, *flags, *arguments, "-o", str(output)], cwd=temporary,
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
                     try:
                         while proc.poll() is None:
@@ -108,7 +131,7 @@ def load_native_library(cancel):
         lib = ctypes.CDLL(str(library))
         lib.spillot_device_bytes.restype = ctypes.c_uint64
         return lib if lib.spillot_device_bytes() else None
-    except (OSError, AttributeError, subprocess.TimeoutExpired):
+    except (OSError, AttributeError, subprocess.SubprocessError):
         return None
 
 
@@ -369,15 +392,20 @@ def _plan_native(shape, p, workers, budget, available, tile_size, batch_size, de
     available_device = int(device_bytes)
     device_budget = available_device * 3 // 4
     device_overhead = 64 * MIB
+    metal = sys.platform == "darwin"
+    device_per_pixel = 64 if metal else 32
+    host_per_pixel = 96 + (device_per_pixel if metal else 0)
     per_patch = 160 * 1024
     halo_span = 2*p + 8
     per_worker = 2*MIB + 128*(p+2)**2
     common = 320*MIB + 40*q**4 + 16*channels**2 + 128*channels
+    if metal:
+        common += device_overhead
     io_bytes = 16*MIB
     minimum_tile = int(tile_size) if tile_size is not None else 1
     minimum_batch = int(batch_size) if batch_size is not None else 1
-    host_tile = 96*(minimum_tile+halo_span)**2
-    if device_overhead + 32*(minimum_tile+halo_span)**2 > device_budget:
+    host_tile = host_per_pixel*(minimum_tile+halo_span)**2
+    if device_overhead + device_per_pixel*(minimum_tile+halo_span)**2 > device_budget:
         return None
     room = budget - common - io_bytes - host_tile - minimum_batch*per_patch
     threads = min(workers, max(1, os.cpu_count() or 1), room//per_worker)
@@ -389,21 +417,21 @@ def _plan_native(shape, p, workers, budget, available, tile_size, batch_size, de
     batch = (int(batch_size) if batch_size is not None else
              min(1024, max_batch, max(1, remaining//(4*per_patch))))
     batch_bytes = batch * per_patch
-    host_limit = math.isqrt((remaining-batch_bytes)//96) - halo_span
-    device_limit = math.isqrt((device_budget-device_overhead)//32) - halo_span
+    host_limit = math.isqrt((remaining-batch_bytes)//host_per_pixel) - halo_span
+    device_limit = math.isqrt((device_budget-device_overhead)//device_per_pixel) - halo_span
     tile = (int(tile_size) if tile_size is not None else
             min(2048, max(height,width), host_limit, device_limit))
     if tile < 1 or tile > min(host_limit, device_limit):
         return None
     tile_pixels = (tile+halo_span)**2
-    return dict(engine="native", memory_budget_mb=round(budget/MIB, 2),
+    return dict(engine="native", accelerator="metal" if metal else "cuda", memory_budget_mb=round(budget/MIB, 2),
                 memory_budget_bytes=budget, available_bytes=available,
-                estimated_peak_bytes=fixed+io_bytes+batch_bytes+96*tile_pixels,
+                estimated_peak_bytes=fixed+io_bytes+batch_bytes+host_per_pixel*tile_pixels,
                 fixed_bytes=fixed, workers=threads, requested_workers=workers,
                 tile_size=tile, batch_size=batch, patch_size=p, halo=p+1,
                 bytes_per_patch_estimate=per_patch, maximum_donors=donor_count,
                 available_device_bytes=available_device, device_budget_bytes=device_budget,
-                estimated_device_bytes=device_overhead + 32*tile_pixels)
+                estimated_device_bytes=device_overhead + device_per_pixel*tile_pixels)
 
 
 def plan_memory(shape, dtype, patch_size, workers, memory_budget_mb=0,
@@ -650,7 +678,9 @@ class _NativeExecutor:
         pointer, integer = ctypes.c_void_p, ctypes.c_int
         lib.gate.argtypes = [pointer] * 2 + [integer] * 5
         lib.diff.argtypes = [pointer] * 3 + [integer] * 6
-        lib.bounds.argtypes = [pointer] * 2 + [integer] * 3
+        self.bounds = getattr(lib, "bounds", None)
+        if self.bounds is not None:
+            self.bounds.argtypes = [pointer] * 2 + [integer] * 3
         lib.batch_solve.argtypes = [integer] * 4 + [pointer] * 5
         self.patch = patch
         side = patch + 2
@@ -785,7 +815,7 @@ class _NativeExecutor:
                 cancel()
                 data[1] = normalized_rect(raw, int(source), region, offsets[source], saturation)
                 if self.lib.gate(data.ctypes.data, gates.ctypes.data, *data.shape[1:], p, 2, 0):
-                    raise NativeUnavailable("CUDA gate failed")
+                    raise NativeUnavailable("GPU patch screening failed")
                 eligible = np.flatnonzero(gates[1])
                 if not eligible.size:
                     continue
@@ -801,12 +831,15 @@ class _NativeExecutor:
                     2,
                     0,
                 ):
-                    raise NativeUnavailable("CUDA donor comparison failed")
+                    raise NativeUnavailable("Native donor comparison failed")
                 costs[eligible] = np.minimum(costs[eligible], scores)
-            if np.isfinite(costs).any():
+            finite = np.isfinite(costs)
+            if self.bounds is None:
+                ambiguous[first:end] = finite.reshape(rows, w)
+            elif finite.any():
                 halo = np.ascontiguousarray(base[first + 1 : end + p + 2, 1:-1])
                 bounds = np.empty((2, rows, w), np.float32)
-                if self.lib.bounds(halo.ctypes.data, bounds.ctypes.data, *halo.shape, p):
+                if self.bounds(halo.ctypes.data, bounds.ctypes.data, *halo.shape, p):
                     raise NativeUnavailable("CUDA threshold bounds failed")
                 remove[first:end] = cost[first:end] < bounds[0]
                 ambiguous[first:end] = ~remove[first:end] & (cost[first:end] < bounds[1])

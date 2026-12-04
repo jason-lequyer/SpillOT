@@ -536,7 +536,8 @@ class TiledSpillOTTests(unittest.TestCase):
         self.assertLessEqual(plan["memory_budget_bytes"], 384 * 1024**2)
 
     def test_native_planner_sizes_tiles_to_free_vram_and_sparse_batch_to_ram(self):
-        with mock.patch.object(self.backend.os, "cpu_count", return_value=40):
+        with mock.patch.object(self.backend.os, "cpu_count", return_value=40), \
+             mock.patch.object(self.backend.sys, "platform", "linux"):
             def plan(host_mib, device_mib):
                 return self.backend.plan_memory(
                     (35, 4000, 4000), np.dtype("float32"), 24, 40,
@@ -555,6 +556,37 @@ class TiledSpillOTTests(unittest.TestCase):
         for result in (high, small_device, small_host):
             self.assertLessEqual(result["estimated_device_bytes"], result["device_budget_bytes"])
             self.assertLessEqual(result["estimated_peak_bytes"], result["memory_budget_bytes"])
+
+    def test_metal_plan_includes_gpu_buffers_in_host_budget(self):
+        def plan(system):
+            with mock.patch.object(self.backend.sys, "platform", system):
+                return self.backend.plan_memory(
+                    (35, 4000, 4000), np.dtype("float32"), 24, 1, memory_budget_mb=640,
+                    batch_size=32, available_bytes=4*1024**3, device_bytes=4*1024**3)
+        metal = plan("darwin")
+        cuda = plan("linux")
+        self.assertEqual(metal["accelerator"], "metal")
+        self.assertEqual(cuda["accelerator"], "cuda")
+        self.assertLess(metal["tile_size"], cuda["tile_size"])
+        self.assertLessEqual(metal["estimated_peak_bytes"], metal["memory_budget_bytes"])
+        self.assertLessEqual(metal["estimated_device_bytes"], metal["device_budget_bytes"])
+        self.assertGreaterEqual(metal["estimated_peak_bytes"] - metal["estimated_device_bytes"],
+                                cuda["fixed_bytes"] + metal["bytes_per_patch_estimate"] * 32)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Requires a Mac with Metal")
+    def test_metal_published_pixels_match_cpu(self):
+        if not self.backend.native_device_bytes(24):
+            self.skipTest("Metal is unavailable")
+        stack = fixture(36, 38, floating=True)
+        gpu_path, gpu = self.make_manifest(stack, patch=24, name="gpu")
+        report, _ = self.run_backend(gpu_path, memory_budget_mb=768, tile_size=32, batch_size=7)
+        self.assertEqual(report["plan"].get("accelerator"), "metal")
+        cpu_path, cpu = self.make_manifest(stack, patch=24, name="cpu")
+        with mock.patch.object(self.backend, "native_device_bytes", return_value=None):
+            self.run_backend(cpu_path, memory_budget_mb=768, tile_size=32, batch_size=7)
+        actual = self.read_output(gpu)
+        self.assertTrue(np.any(actual[0] != stack[0]))
+        np.testing.assert_array_equal(actual.view(np.uint32), self.read_output(cpu).view(np.uint32))
 
     def test_native_failure_after_one_tile_replans_without_publishing_partial_pixels(self):
         stack = fixture(27, 29, floating=True)

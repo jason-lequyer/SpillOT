@@ -67,7 +67,7 @@ pixel coordinates; the source origin is retained in the output metadata.
 - SpillOT supports unsigned 8-bit, unsigned 16-bit and 32-bit float
   images. Other source pixel types are rejected before export to avoid silently
   losing precision.
-- The shared backend automatically uses a compatible NVIDIA GPU for 24×24 patches and sizes tiles to fit available memory. [GPU requirements](../README.md#does-the-fiji-plugin-use-a-gpu)
+- The shared backend automatically detects Metal on macOS or CUDA on Linux and Windows for eligible 24×24-patch runs, and falls back to the CPU. [GPU requirements](../README.md#does-the-fiji-plugin-use-a-gpu)
 
 ## Scripting
 

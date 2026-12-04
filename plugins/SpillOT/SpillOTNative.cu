@@ -6,9 +6,13 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#ifdef SPILLOT_HOST_ONLY
+#include <array>
+#else
 #include <cuda_runtime.h>
-#include <limits>
 #include <math_constants.h>
+#endif
+#include <limits>
 #include <thread>
 #include <vector>
 #ifdef _WIN32
@@ -149,6 +153,114 @@ static int solve(int n, const int *ptr, const int *col, const float *w,
   return 0;
 }
 
+#ifdef SPILLOT_HOST_ONLY
+static constexpr int patch_side = 24;
+static constexpr int patch_area = patch_side * patch_side;
+
+static int reflected(int index) {
+  if (index < 0)
+    return -1 - index;
+  if (index >= patch_side)
+    return 2 * patch_side - 1 - index;
+  return index;
+}
+
+using Footprint = std::array<std::array<uint16_t, 20>, patch_area>;
+static const Footprint &median_footprint() {
+  static const Footprint offsets = [] {
+    Footprint result{};
+    for (int i = 0; i < patch_area; ++i) {
+      int count = 0;
+      for (int dy = -2; dy <= 2; ++dy)
+        for (int dx = -2; dx <= 2; ++dx)
+          if ((dx || dy) && dx * dx + dy * dy <= 6)
+            result[i][count++] = reflected(i / patch_side + dy) * patch_side +
+                                 reflected(i % patch_side + dx);
+    }
+    return result;
+  }();
+  return offsets;
+}
+
+static float donor_score(const float *target, const float *donor, int stride,
+                         const Footprint &footprint) {
+  float target_min = INFINITY, donor_min = INFINITY, positive_min = INFINITY;
+  for (int y = 0; y < patch_side; ++y)
+    for (int x = 0; x < patch_side; ++x) {
+      const size_t j = size_t(y) * stride + x;
+      target_min = std::min(target_min, target[j]);
+      donor_min = std::min(donor_min, donor[j]);
+      if (target[j] > 0)
+        positive_min = std::min(positive_min, target[j]);
+    }
+  if (positive_min == INFINITY)
+    positive_min = 0;
+  const float target_offset = positive_min - target_min;
+  const float donor_offset = positive_min - donor_min;
+  std::array<float, patch_area> ratios, valid_ratios;
+  int valid = 0;
+  for (int i = 0; i < patch_area; ++i) {
+    const size_t j = size_t(i / patch_side) * stride + i % patch_side;
+    float ratio = (target[j] + target_offset) / ((donor[j] + donor_offset) + 1e-8f);
+    if (target[j] > 0 && std::isfinite(ratio)) {
+      valid_ratios[valid++] = ratio;
+      ratios[i] = ratio;
+    } else
+      ratios[i] = INFINITY;
+  }
+  float scale = 1.f;
+  if (valid) {
+    auto mid = valid_ratios.begin() + valid / 2;
+    std::nth_element(valid_ratios.begin(), mid, valid_ratios.begin() + valid);
+    scale = (valid % 2) ? *mid : (*std::max_element(valid_ratios.begin(), mid) + *mid) * .5f;
+    if (!std::isfinite(scale))
+      scale = 1.f;
+  }
+  std::replace(ratios.begin(), ratios.end(), float(INFINITY), scale);
+  const float low = std::max(scale * .05f, 0.f);
+  const float high = std::max(scale * 20.f, 1e-6f);
+  float sum = 0;
+  for (int i = 0; i < patch_area; ++i) {
+    std::array<float, 20> neighbors;
+    int below = 0, above = 0;
+    for (int k = 0; k < 20; ++k) {
+      neighbors[k] = ratios[footprint[i][k]];
+      below += neighbors[k] < scale;
+      above += neighbors[k] > scale;
+    }
+    float median = scale;
+    if (below > 10 || above >= 10) {
+      auto middle = neighbors.begin() + 10;
+      std::nth_element(neighbors.begin(), middle, neighbors.end());
+      median = *middle;
+    }
+    const float multiplier = std::min(high, std::max(low, median));
+    const size_t j = size_t(i / patch_side) * stride + i % patch_side;
+    float delta = (target[j] + target_offset) - (donor[j] + donor_offset) * multiplier;
+    sum += std::abs(delta) * (target[j] > 0 ? 1.f : .05f);
+  }
+  return sum;
+}
+
+SPILLOT_API int diff(const float *data, const int *indices, float *out,
+                     int pairs, int h, int w, int p, int nch, int target) {
+  if (p != patch_side || w < p || h < p || target < 0 || target >= nch || pairs < 0)
+    return 1;
+  const size_t row = size_t(w - p + 1), positions = row * (h - p + 1);
+  const size_t pixels = size_t(w) * h;
+  const auto &footprint = median_footprint();
+  for (int k = 0; k < pairs; ++k) {
+    if (indices[k] < 0 || size_t(indices[k]) / positions >= size_t(nch))
+      return 1;
+    const size_t donor = size_t(indices[k]) / positions;
+    const size_t origin = size_t(indices[k]) % positions;
+    const size_t first = (origin / row) * w + origin % row;
+    out[k] = donor_score(data + pixels * target + first, data + pixels * donor + first,
+                         w, footprint);
+  }
+  return 0;
+}
+#else
 __global__ void gate_kernel(const float *input, uint8_t *pass, int height,
                             int width, int patch, int channels, int target) {
   const int x = blockIdx.x * blockDim.x + threadIdx.x;
@@ -449,6 +561,8 @@ SPILLOT_API uint64_t spillot_device_bytes() {
     return 0;
   return available;
 }
+#endif
+
 SPILLOT_API int batch_solve(int n, int m, int count, int workers,
                             const int *ptr, const int *col,
                             const float *weights, int *matches, int *statuses) {

@@ -31,7 +31,12 @@ tasks.test {
 // Bundle the same Python backend that the Fiji plugin and the command line use,
 // so there is a single source of truth for the algorithm.
 tasks.processResources {
-    from(listOf("../plugins/SpillOT/SpillOT.py", "../plugins/SpillOT/SpillOTMemory.py", "../plugins/SpillOT/SpillOTNative.cu")) {
+    from(listOf(
+        "../plugins/SpillOT/SpillOT.py",
+        "../plugins/SpillOT/SpillOTMemory.py",
+        "../plugins/SpillOT/SpillOTNative.cu",
+        "../plugins/SpillOT/SpillOTMetal.mm"
+    )) {
         into("qupath/ext/spillot")
     }
 }
