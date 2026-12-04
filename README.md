@@ -574,4 +574,4 @@ imagecodecs
 
 ## Does the Fiji plugin use a GPU?
 
-No. The Fiji spillover-removal plugin is CPU-based. The separate denoiser scripts can use a GPU.
+Fiji, QuPath and the terminal runner automatically use a compatible NVIDIA GPU for the default 24×24 patches when the CUDA toolkit (including `nvcc`) and a supported host C++ compiler are available on Linux or Windows. The first run builds and caches the native library. The planner sizes tiles and assignment batches to fit host RAM and available GPU memory. CPU processing is automatic for other patch sizes and systems.

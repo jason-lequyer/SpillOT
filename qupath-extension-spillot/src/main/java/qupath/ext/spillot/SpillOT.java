@@ -744,12 +744,14 @@ public final class SpillOT {
         return "";
     }
 
+    private static final List<String> RUNNER_FILES = List.of("SpillOT.py", "SpillOTMemory.py", "SpillOTNative.cu");
+
     /** Copy the bundled backend files to a temporary folder and return the memory-aware runner. */
     static Path extractRunner() throws IOException {
         Path dir = Files.createTempDirectory("spillot-qupath-");
         Path runner = dir.resolve("SpillOTMemory.py");
         try {
-            for (String name : List.of("SpillOT.py", "SpillOTMemory.py")) {
+            for (String name : RUNNER_FILES) {
                 try (InputStream in = SpillOT.class.getResourceAsStream(name)) {
                     if (in == null)
                         throw new IOException(name + " is missing from the extension jar.");
@@ -768,8 +770,8 @@ public final class SpillOT {
             return;
         Path directory = runner.getParent();
         try {
-            Files.deleteIfExists(directory.resolve("SpillOT.py"));
-            Files.deleteIfExists(directory.resolve("SpillOTMemory.py"));
+            for (String name : RUNNER_FILES)
+                Files.deleteIfExists(directory.resolve(name));
             Files.deleteIfExists(directory);
         } catch (IOException ignored) {
             // Only private temporary runner files are involved.

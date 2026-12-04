@@ -21,6 +21,8 @@ from __future__ import annotations
 import argparse
 import concurrent.futures as cf
 import csv
+import ctypes
+import hashlib
 import importlib.util
 import json
 import math
@@ -29,6 +31,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -40,6 +43,74 @@ from tifffile import TiffWriter
 DEFAULT_BACKEND = Path(__file__).resolve().with_name("SpillOT.py")
 _WORKER_BACKEND = None
 MIB = 1024 * 1024
+
+def load_native_library(cancel):
+    if sys.platform not in ("linux", "win32"):
+        return None
+    windows = os.name == "nt"
+    try:
+        driver = ctypes.WinDLL("nvcuda.dll") if windows else ctypes.CDLL("libcuda.so.1")
+        dev = ctypes.c_int()
+        major, minor = ctypes.c_int(), ctypes.c_int()
+        if (driver.cuInit(0) or driver.cuDeviceGet(ctypes.byref(dev), 0)
+                or driver.cuDeviceGetAttribute(ctypes.byref(major), 75, dev)
+                or driver.cuDeviceGetAttribute(ctypes.byref(minor), 76, dev)):
+            return None
+        capability = 10 * major.value + minor.value
+        compiler = shutil.which("nvcc")
+        if not compiler:
+            toolkit = os.environ.get("CUDA_PATH") or os.environ.get("CUDA_HOME") or "/usr/local/cuda"
+            compiler = shutil.which("nvcc", path=str(Path(toolkit) / "bin"))
+        if not compiler:
+            return None
+        source = Path(__file__).with_name("SpillOTNative.cu")
+        cache_root = os.environ.get("LOCALAPPDATA" if windows else "XDG_CACHE_HOME")
+        cache = (Path(cache_root) if cache_root else Path.home() / ".cache") / "SpillOT"
+        cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+        flags = ["-O3", "-std=c++14", "--shared", "--fmad=false", "--prec-div=true",
+                 "--ftz=false"]
+        if not windows:
+            flags.extend(["-Xcompiler", "-fPIC,-pthread,-ffp-contract=off"])
+        key = hashlib.sha256(source.read_bytes())
+        key.update(repr((compiler, Path(compiler).stat().st_mtime_ns, capability,
+                         sys.platform, flags)).encode())
+        library = cache / (key.hexdigest() + (".dll" if windows else ".so"))
+        if not library.is_file():
+            cancel()
+            listed = subprocess.run([compiler, "--list-gpu-arch"], capture_output=True,
+                                    text=True, timeout=15)
+            arches = [int(line[8:]) for line in listed.stdout.split()
+                      if line.startswith("compute_") and line[8:].isdigit()]
+            arch = max((a for a in arches if a <= capability), default=0)
+            if not arch:
+                return None
+            target = f"arch=compute_{arch},code=[sm_{arch},compute_{arch}]"
+            with tempfile.TemporaryDirectory(dir=cache) as temporary:
+                output = Path(temporary) / library.name
+                with subprocess.Popen([compiler, *flags, "-gencode", target, str(source),
+                                       "-o", str(output)], cwd=temporary,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
+                    try:
+                        while proc.poll() is None:
+                            cancel()
+                            time.sleep(0.1)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                    if proc.returncode:
+                        return None
+                if not library.exists():
+                    try:
+                        os.replace(output, library)
+                    except PermissionError:
+                        if not library.exists():
+                            raise
+        lib = ctypes.CDLL(str(library))
+        lib.spillot_device_bytes.restype = ctypes.c_uint64
+        return lib if lib.spillot_device_bytes() else None
+    except (OSError, AttributeError, subprocess.TimeoutExpired):
+        return None
+
 
 def load_backend(path: str | Path):
     name = "_spillot_low_memory_stock"
@@ -59,6 +130,13 @@ def patch_seed(seed: int, channel: int, global_patch: int) -> int:
     value = ((value ^ (value >> 30)) * 0xBF58476D1CE4E5B9) & mask
     value = ((value ^ (value >> 27)) * 0x94D049BB133111EB) & mask
     return (value ^ (value >> 31)) & 0xFFFFFFFF
+
+def set_patch_random(seed, channel, index, rng):
+    if callable(seed):
+        rng.set_state(seed(channel, index))
+    else:
+        rng.seed(patch_seed(seed, channel, index))
+
 
 def configure_graph(backend, patch_size: int) -> None:
     """Create exactly the stock index tuples without ten dense float tensors."""
@@ -127,36 +205,43 @@ def reflection_masks(ys: np.ndarray, xs: np.ndarray,
 def _init_worker(backend_path: str, patch_size: int) -> None:
     global _WORKER_BACKEND
     _WORKER_BACKEND = load_backend(backend_path)
+    _WORKER_BACKEND.patch_rng = np.random.RandomState(0)
     configure_graph(_WORKER_BACKEND, patch_size)
 
 def _solve_worker(task):
-    local_index, global_index, patch, masks, seed, channel = task
+    local_index, patch, masks, random_state = task
     backend = _WORKER_BACKEND
     backend.base2d = patch[None, :, :, None]
     backend.rf = masks[:, :, :, None]
-    np.random.seed(patch_seed(seed, channel, global_index))
-    _, domino = backend._solve_one_plane(0)
+    if isinstance(random_state, tuple):
+        backend.patch_rng.set_state(random_state)
+    else:
+        backend.patch_rng.seed(random_state)
+    _, domino = backend._solve_one_plane(0, backend.patch_rng)
     return local_index, domino
 
-def target_statistics(backend, base: np.ndarray, domino: np.ndarray):
-    """The stock per-column tolerance, with the same operations/dtypes."""
-    pixels, positions = base.shape
-    base_nonzero = np.where(base > 0, base, np.inf)
-    base_min = base_nonzero.min(axis=0)
-    base_min[~np.isfinite(base_min)] = 0.0
-    base_min = base_min.astype(np.float32)
-    base_shift = base + (base_min - base.min(axis=0))
-    dom_shift = domino + (base_min - domino.min(axis=0))
+def target_support(backend, base):
     positive = base > 0
+    minimum = np.where(positive, base, np.inf).min(axis=0)
+    minimum[~np.isfinite(minimum)] = 0.0
     support = positive.sum(axis=0).astype(np.int32)
     if backend.DEFAULT_DROPOUT_ROBUST:
         weights = np.where(positive, np.float32(1.0),
-                           np.float32(backend.DEFAULT_DROPOUT_ZERO_WEIGHT)).astype(np.float32)
-        difference = np.sum(weights * np.abs(base_shift - dom_shift), axis=0)
+                           np.float32(backend.DEFAULT_DROPOUT_ZERO_WEIGHT))
     else:
         weights = np.ones_like(base, dtype=np.float32)
-        difference = np.sum(np.abs(base_shift - dom_shift), axis=0)
-    return difference, base_min, weights, support
+    return minimum, weights, support
+
+
+def target_statistics(backend, base: np.ndarray, domino: np.ndarray):
+    minimum, weights, support = target_support(backend, base)
+    base_shift = base + (minimum - base.min(axis=0))
+    dom_shift = domino + (minimum - domino.min(axis=0))
+    delta = np.abs(base_shift - dom_shift)
+    if backend.DEFAULT_DROPOUT_ROBUST:
+        delta *= weights
+    return np.sum(delta, axis=0), minimum, weights, support
+
 
 def load_selection(csv_path: Path, channels: int, explicit: bool) -> np.ndarray:
     matrix = np.zeros((channels, channels), dtype=np.float32)
@@ -276,8 +361,54 @@ def available_memory_bytes():
             return 1024 * MIB
 
 
+def _plan_native(shape, p, workers, budget, available, tile_size, batch_size, device_bytes, donor_count):
+    if p != 24 or donor_count < 1 or (batch_size is not None and int(batch_size) > 1024):
+        return None
+    channels, height, width = map(int, shape)
+    q = p + 4
+    available_device = int(device_bytes)
+    device_budget = available_device * 3 // 4
+    device_overhead = 64 * MIB
+    per_patch = 160 * 1024
+    halo_span = 2*p + 8
+    per_worker = 2*MIB + 128*(p+2)**2
+    common = 320*MIB + 40*q**4 + 16*channels**2 + 128*channels
+    io_bytes = 16*MIB
+    minimum_tile = int(tile_size) if tile_size is not None else 1
+    minimum_batch = int(batch_size) if batch_size is not None else 1
+    host_tile = 96*(minimum_tile+halo_span)**2
+    if device_overhead + 32*(minimum_tile+halo_span)**2 > device_budget:
+        return None
+    room = budget - common - io_bytes - host_tile - minimum_batch*per_patch
+    threads = min(workers, max(1, os.cpu_count() or 1), room//per_worker)
+    if threads < 1:
+        return None
+    fixed = common + threads*per_worker
+    remaining = budget - fixed - io_bytes
+    max_batch = (remaining - host_tile) // per_patch
+    batch = (int(batch_size) if batch_size is not None else
+             min(1024, max_batch, max(1, remaining//(4*per_patch))))
+    batch_bytes = batch * per_patch
+    host_limit = math.isqrt((remaining-batch_bytes)//96) - halo_span
+    device_limit = math.isqrt((device_budget-device_overhead)//32) - halo_span
+    tile = (int(tile_size) if tile_size is not None else
+            min(2048, max(height,width), host_limit, device_limit))
+    if tile < 1 or tile > min(host_limit, device_limit):
+        return None
+    tile_pixels = (tile+halo_span)**2
+    return dict(engine="native", memory_budget_mb=round(budget/MIB, 2),
+                memory_budget_bytes=budget, available_bytes=available,
+                estimated_peak_bytes=fixed+io_bytes+batch_bytes+96*tile_pixels,
+                fixed_bytes=fixed, workers=threads, requested_workers=workers,
+                tile_size=tile, batch_size=batch, patch_size=p, halo=p+1,
+                bytes_per_patch_estimate=per_patch, maximum_donors=donor_count,
+                available_device_bytes=available_device, device_budget_bytes=device_budget,
+                estimated_device_bytes=device_overhead + 32*tile_pixels)
+
+
 def plan_memory(shape, dtype, patch_size, workers, memory_budget_mb=0,
-                tile_size=None, batch_size=None, available_bytes=None):
+                tile_size=None, batch_size=None, available_bytes=None,
+                device_bytes=None, donor_count=1, terminal=False):
     """Conservative working-set plan, including Python workers and solver cost.
 
     The budget is an allocation target, not a hard OS RSS limit. The raw input,
@@ -288,7 +419,7 @@ def plan_memory(shape, dtype, patch_size, workers, memory_budget_mb=0,
     channels, height, width = map(int, shape)
     p = int(patch_size)
     workers = int(workers)
-    if min(channels, height, width) < 1 or p < 4 or p % 2:
+    if min(channels, height, width, p) < 1 or (not terminal and (p < 4 or p % 2)):
         raise ValueError("Shape must be positive and patch_size must be an even integer >= 4.")
     if min(height, width) < p:
         raise ValueError("Image height and width must be at least the patch size.")
@@ -304,11 +435,18 @@ def plan_memory(shape, dtype, patch_size, workers, memory_budget_mb=0,
     # An explicit budget cannot reserve memory the machine does not currently
     # have. Keep a smaller safety margin because the caller chose that budget.
     budget = min(budget, int(available * 0.80))
+    if device_bytes:
+        native = _plan_native(shape, p, workers, budget, available, tile_size, batch_size,
+                              device_bytes, int(donor_count))
+        if native is not None:
+            return native
     q = p + 4
     parent_bytes = 256 * MIB + 40 * q**4
     worker_bytes = 256 * MIB + 32 * q**4
     requested_workers = workers
     workers = min(workers, max(1, os.cpu_count() or 1))
+    if sys.platform == "win32":
+        workers = min(workers, 61)
     per_patch = 64 * q*q + 160 * p*p
     minimum_work = per_patch * 2 + 40 * (2 * (p+1) + 1)**2 + 16 * MIB
     while workers > 1 and parent_bytes + workers * worker_bytes + minimum_work + 16 * MIB >= budget:
@@ -333,7 +471,7 @@ def plan_memory(shape, dtype, patch_size, workers, memory_budget_mb=0,
     if estimate > budget:
         raise ValueError("The requested tile and batch sizes exceed the memory budget; "
                          "reduce --tile-size, --batch-size, patch size, or workers.")
-    return dict(memory_budget_mb=round(budget/MIB, 2), memory_budget_bytes=budget,
+    return dict(engine="cpu", memory_budget_mb=round(budget/MIB, 2), memory_budget_bytes=budget,
                 available_bytes=available, estimated_peak_bytes=estimate,
                 fixed_bytes=fixed, workers=workers, requested_workers=requested_workers,
                 tile_size=tile, batch_size=batch, patch_size=p, halo=p+1,
@@ -409,6 +547,8 @@ def patch_bounds(core, height, width, patch):
 
 def _reflected_indices(lo, hi, length):
     indices = np.arange(lo, hi, dtype=np.int64)
+    if length == 1:
+        return np.zeros_like(indices)
     period = 2*(length-1)
     indices %= period
     return np.where(indices < length, indices, period-indices)
@@ -454,6 +594,290 @@ def _stop_pool(pool, failed):
             process.join(timeout=1)
 
 
+class NativeUnavailable(RuntimeError):
+    pass
+
+
+def _native_supports_patch(patch):
+    if patch != 24:
+        return False
+    from importlib.metadata import version
+
+    parts = version("scipy").split(".")
+    return parts[0] == "1" and int(parts[1]) >= 9
+
+
+def native_device_bytes(patch, cancel=lambda: None):
+    if not _native_supports_patch(patch):
+        return None
+    lib = load_native_library(cancel)
+    if lib is None:
+        return None
+    return int(lib.spillot_device_bytes()) or None
+
+
+def make_native_backend(backend, patch, shape, minimum, maximum, cancel):
+    if not _native_supports_patch(patch) or (shape[1] - patch + 1) * (shape[2] - patch + 1) <= 1:
+        return None
+    if not (np.isfinite(minimum).all() and np.isfinite(maximum).all()):
+        return None
+    adjusted = np.asarray(maximum, dtype=np.float64) - np.minimum(minimum, 0.0)
+    if np.any(adjusted >= 1.0e10) or np.any(np.abs(minimum) > np.finfo(np.float32).max):
+        return None
+    settings = (
+        backend.DEFAULT_DROPOUT_ROBUST,
+        backend.DEFAULT_DROPOUT_ZERO_WEIGHT,
+        backend.DEFAULT_MIN_SIGNAL_PIXELS,
+        backend.DEFAULT_DROPOUT_TOLERANCE,
+        backend.DEFAULT_CORE_GATE,
+        backend.DEFAULT_CORE_FRACTION,
+        backend.DEFAULT_MIN_CORE_OVERLAP,
+        backend.DEFAULT_SOURCE_CONTRAST_GATE,
+        backend.DEFAULT_MIN_SOURCE_TO_TARGET_RANGE_RATIO,
+        backend.NORM_RADIUS,
+    )
+    if settings != (True, 0.05, 4, 1.25, True, 0.2, 0.6, True, 0.1, 2.5):
+        return None
+    lib = load_native_library(cancel)
+    if lib is None or not lib.spillot_device_bytes():
+        return None
+    return _NativeExecutor(lib, backend, patch)
+
+
+class _NativeExecutor:
+    def __init__(self, lib, backend, patch):
+        self.lib = lib
+        pointer, integer = ctypes.c_void_p, ctypes.c_int
+        lib.gate.argtypes = [pointer] * 2 + [integer] * 5
+        lib.diff.argtypes = [pointer] * 3 + [integer] * 6
+        lib.bounds.argtypes = [pointer] * 2 + [integer] * 3
+        lib.batch_solve.argtypes = [integer] * 4 + [pointer] * 5
+        self.patch = patch
+        side = patch + 2
+        self.nodes = side * side
+        y, x = np.mgrid[0:side, 0:side].reshape(2, -1)
+        nodes = np.arange(self.nodes)
+        graph = np.zeros((self.nodes, self.nodes), dtype=bool)
+        self.directions = []
+        for dy, dx in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
+            yy, xx = y + dy, x + dx
+            valid = (yy >= 0) & (xx >= 0) & (yy < side) & (xx < side)
+            edges = (nodes[valid], yy[valid] * side + xx[valid])
+            graph[edges] = True
+            self.directions.append((valid, edges))
+        by, bx, ey, ex = backend.bord_idx
+        border = ((by - 1) * side + bx - 1, (ey - 1) * side + ex - 1)
+        graph[border] = True
+        rows, cols = np.nonzero(graph)
+        self.columns = cols.astype(np.int32)
+        self.rptr = np.r_[0, np.cumsum(graph.sum(axis=1))].astype(np.int32)
+        self.edge_index = np.full(graph.shape, -1, np.int32)
+        self.edge_index[rows, cols] = np.arange(len(cols))
+        self.directions = [(valid, self.edge_index[edges]) for valid, edges in self.directions]
+        self.border_edges = self.edge_index[border]
+
+    def _weights(self, backend, patch, masks, rng, out):
+        differences = np.stack(
+            (
+                patch[:-2, 2:] - patch[1:-1, 2:],
+                patch[2:, :-2] - patch[1:-1, :-2],
+                patch[:-2, :-2] - patch[:-2, 1:-1],
+                patch[2:, 2:] - patch[2:, 1:-1],
+            )
+        ).reshape(4, self.nodes)
+        worst = np.argsort(np.abs(differences) + backend.FLOAT32_MIN, axis=0)[3]
+        noise = (rng.rand(4, self.nodes) / 10).astype(np.float32)
+        for direction, (valid, edges) in enumerate(self.directions):
+            cost = np.where(worst == direction, backend.FLOAT32_MAX_8RT, np.float32(1))
+            out[edges] = (cost + noise[direction])[valid]
+        out[self.border_edges] = backend.FLOAT32_MAX_4RT
+        side = self.patch + 2
+        for mask in masks:
+            if not (mask == 2).any():
+                continue
+            sy, sx = np.where(mask == 1)
+            ey, ex = np.where(mask == 2)
+            n = min(len(ey), len(sy))
+            sy, sx, ey, ex = sy[:n], sx[:n], ey[:n], ex[:n]
+            valid = (np.minimum.reduce((sy, sx, ey, ex)) >= 1) & (np.maximum.reduce((sy, sx, ey, ex)) <= side)
+            src = (sy[valid] - 1) * side + sx[valid] - 1
+            dst = (ey[valid] - 1) * side + ex[valid] - 1
+            edges = self.edge_index[src, dst]
+            if np.any(edges < 0):
+                return False
+            out[edges] = backend.FLOAT32_MAX_SQRT
+        return True
+
+    def _thresholds(self, backend, patches, masks, channel, global_indices, seed, workers, cancel, rng):
+        p = self.patch
+        count = len(global_indices)
+        weights = np.empty((count, len(self.columns)), np.float32)
+        assignments = np.empty((count, self.nodes), np.int32)
+        status = np.empty(count, np.int32)
+        usable = np.empty(count, bool)
+        states = [] if callable(seed) else None
+
+        def reset_rng(index):
+            if callable(seed):
+                rng.set_state(seed(channel, int(global_indices[index])))
+            else:
+                rng.seed(patch_seed(seed, channel, int(global_indices[index])))
+
+        for i in range(count):
+            cancel()
+            reset_rng(i)
+            if states is not None:
+                states.append(rng.get_state())
+            usable[i] = self._weights(backend, patches[0, :, :, i], masks[:, :, :, i], rng, weights[i])
+        self.lib.batch_solve(
+            self.nodes,
+            len(self.columns),
+            count,
+            workers,
+            self.rptr.ctypes.data,
+            self.columns.ctypes.data,
+            weights.ctypes.data,
+            assignments.ctypes.data,
+            status.ctypes.data,
+        )
+        domino = np.empty((p * p, count), np.float32)
+        try:
+            backend.base2d, backend.rf = patches, masks
+            for i in range(count):
+                cancel()
+                if status[i] or not usable[i]:
+                    if states is not None:
+                        rng.set_state(states[i])
+                    else:
+                        reset_rng(i)
+                    _, transformed = backend._solve_one_plane(i, rng)
+                else:
+                    source = patches[0, 1:-1, 1:-1, i].ravel()
+                    transformed = source[assignments[i]].reshape(p + 2, p + 2)
+                domino[:, i] = transformed[1:-1, 1:-1].ravel()
+        finally:
+            _release_backend_arrays(backend)
+        base = patches[0, 2:-2, 2:-2].copy().reshape(p * p, -1)
+        if count == 1:
+            base = np.repeat(base, 2, axis=1)
+            domino = np.repeat(domino, 2, axis=1)
+        return target_statistics(backend, base, domino)[0][:count] * np.float32(1.25)
+
+    def _decisions(self, base, raw, donors, offsets, saturation, ya, yb, xa, xb, cancel):
+        p = self.patch
+        h, w = yb - ya, xb - xa
+        remove = np.zeros((h, w), bool)
+        cost = np.full((h, w), np.inf, np.float32)
+        ambiguous = np.zeros((h, w), bool)
+        if w > 1 << 20:
+            raise NativeUnavailable("Tile width exceeds native indexing limits")
+        stripe = max(1, 65536 // w)
+        for first in range(0, h, stripe):
+            cancel()
+            end = min(h, first + stripe)
+            rows = end - first
+            region = (ya + first, ya + end + p - 1, xa, xb + p - 1)
+            data = np.empty((2, rows + p - 1, w + p - 1), np.float32)
+            data[0] = base[first + 2 : end + p + 1, 2:-2]
+            gates = np.empty((2, rows, w), np.uint8)
+            costs = cost[first:end].reshape(-1)
+            for source in donors:
+                cancel()
+                data[1] = normalized_rect(raw, int(source), region, offsets[source], saturation)
+                if self.lib.gate(data.ctypes.data, gates.ctypes.data, *data.shape[1:], p, 2, 0):
+                    raise NativeUnavailable("CUDA gate failed")
+                eligible = np.flatnonzero(gates[1])
+                if not eligible.size:
+                    continue
+                indices = np.ascontiguousarray(eligible + rows * w, dtype=np.int32)
+                scores = np.empty(len(eligible), np.float32)
+                if self.lib.diff(
+                    data.ctypes.data,
+                    indices.ctypes.data,
+                    scores.ctypes.data,
+                    len(indices),
+                    *data.shape[1:],
+                    p,
+                    2,
+                    0,
+                ):
+                    raise NativeUnavailable("CUDA donor comparison failed")
+                costs[eligible] = np.minimum(costs[eligible], scores)
+            if np.isfinite(costs).any():
+                halo = np.ascontiguousarray(base[first + 1 : end + p + 2, 1:-1])
+                bounds = np.empty((2, rows, w), np.float32)
+                if self.lib.bounds(halo.ctypes.data, bounds.ctypes.data, *halo.shape, p):
+                    raise NativeUnavailable("CUDA threshold bounds failed")
+                remove[first:end] = cost[first:end] < bounds[0]
+                ambiguous[first:end] = ~remove[first:end] & (cost[first:end] < bounds[1])
+        return cost, remove, ambiguous
+
+    def process_core(
+        self,
+        backend,
+        workers,
+        raw,
+        result,
+        channel,
+        donors,
+        offsets,
+        saturation,
+        core,
+        patch,
+        batch_size,
+        seed,
+        cancel,
+        tick,
+    ):
+        if patch != self.patch:
+            raise NativeUnavailable("Unexpected patch size")
+        height, width = raw.shape[1:]
+        y0, y1, x0, x1 = core
+        ya, yb, xa, xb = patch_bounds(core, height, width, patch)
+        region = (ya - 2, yb + patch + 1, xa - 2, xb + patch + 1)
+        try:
+            base = normalized_rect(raw, channel, region, offsets[channel], saturation)
+            cost, remove, ambiguous = self._decisions(
+                base, raw, donors, offsets, saturation, ya, yb, xa, xb, cancel
+            )
+            ys, xs = np.where(ambiguous)
+            batch = max(1, min(1024, batch_size))
+            rng = np.random.RandomState(0)
+            for start in range(0, len(ys), batch):
+                cancel()
+                yy, xx = ys[start : start + batch], xs[start : start + batch]
+                patches = selected_patches(base, yy, xx, patch + 4)
+                masks = reflection_masks(yy + ya, xx + xa, height, width, patch + 4)
+                global_indices = (yy + ya) * (width - patch + 1) + xx + xa
+                threshold = self._thresholds(
+                    backend, patches, masks, channel, global_indices, seed, workers, cancel, rng
+                )
+                remove[yy, xx] = cost[yy, xx] < threshold
+            sums = np.zeros((y1 - y0, x1 - x0), np.float32)
+            counts = np.zeros_like(sums)
+            for dy in reversed(range(patch)):
+                cancel()
+                ystart, yend = max(y0, ya + dy), min(y1, yb + dy)
+                if ystart >= yend:
+                    continue
+                for dx in reversed(range(patch)):
+                    xstart, xend = max(x0, xa + dx), min(x1, xb + dx)
+                    if xstart >= xend:
+                        continue
+                    out = np.s_[ystart - y0 : yend - y0, xstart - x0 : xend - x0]
+                    value = base[ystart - ya + 2 : yend - ya + 2, xstart - xa + 2 : xend - xa + 2]
+                    kept = ~remove[ystart - ya - dy : yend - ya - dy, xstart - xa - dx : xend - xa - dx]
+                    np.add(sums[out], value, out=sums[out], where=kept)
+                    counts[out] += 1
+            sums /= counts
+        except MemoryError as exc:
+            raise NativeUnavailable("Insufficient memory for the accelerated tile") from exc
+        cancel()
+        result.write(0, y0, x0, sums)
+        tick(remove.size * (1 + len(donors)))
+        return remove.size, int(remove.sum())
+
+
 def process_core(backend, pool, raw, result, channel, donors, offsets,
                  saturation, core, patch, batch_size, seed, cancel, tick):
     """Restore one core using every overlapping global patch in row-major order."""
@@ -468,60 +892,68 @@ def process_core(backend, pool, raw, result, channel, donors, offsets,
     sums = np.zeros((y1-y0, x1-x0), dtype=np.float32)
     counts = np.zeros_like(sums)
     removed_total = 0
+    rng = np.random.RandomState(0) if pool is None else None
     for first in range(0, positions, batch_size):
         cancel()
         local = np.arange(first, min(positions, first+batch_size), dtype=np.int64)
         ys, xs = ya + local//origin_width, xa + local % origin_width
         global_indices = ys*(width-patch+1)+xs
         base_patches = selected_patches(base, ys-ya, xs-xa, q)
-        masks = reflection_masks(ys, xs, height, width, q)
-        domino = base_patches.copy()
-        if pool is None:
-            backend.base2d, backend.rf = base_patches, masks
-            for index, global_index in enumerate(global_indices):
-                cancel()
-                np.random.seed(patch_seed(seed, channel, int(global_index)))
-                _, new_patch = backend._solve_one_plane(index)
-                domino[0, 1:-1, 1:-1, index] = new_patch
-        else:
-            tasks = ((index, int(global_index), base_patches[0, :, :, index].copy(),
-                      masks[:, :, :, index].copy(), seed, channel)
-                     for index, global_index in enumerate(global_indices))
-            # At most one bounded batch is submitted, even on Python versions
-            # whose Executor.map consumes the complete iterable eagerly.
-            for index, new_patch in pool.map(_solve_worker, tasks, chunksize=1):
-                cancel()
-                domino[0, 1:-1, 1:-1, index] = new_patch
-        core_base = base_patches[0, 2:-2, 2:-2].copy().reshape(patch*patch, -1)
-        core_domino = domino[0, 2:-2, 2:-2].copy().reshape(patch*patch, -1)
-        # NumPy uses a different reduction path for one contiguous column.
-        # Duplicate a singleton metric column to retain the legacy multi-column
-        # path whenever the full image has more than one patch. Ignore the copy.
-        singleton = len(local) == 1 and (height-patch+1)*(width-patch+1) > 1
-        if singleton:
-            core_base = np.repeat(core_base, 2, axis=1)
-            core_domino = np.repeat(core_domino, 2, axis=1)
-        difference, minimum, weights, support = target_statistics(backend, core_base, core_domino)
+        base_flat = base_patches[0, 2:-2, 2:-2].reshape(patch*patch, -1)
+        minimum, weights, support = target_support(backend, base_flat)
         backend._init_compare_pool(
-            np.empty((1, 1, 0, 0), dtype=np.float32), core_base, difference, patch, minimum,
+            np.empty((1, 1, 0, 0), dtype=np.float32), base_flat, None, patch, minimum,
             weights, support, backend.DEFAULT_DROPOUT_ROBUST, backend.DEFAULT_DROPOUT_ZERO_WEIGHT,
             backend.DEFAULT_MIN_SIGNAL_PIXELS, backend.DEFAULT_DROPOUT_TOLERANCE,
             backend.DEFAULT_CORE_GATE, backend.DEFAULT_CORE_FRACTION, backend.DEFAULT_MIN_CORE_OVERLAP,
             backend.DEFAULT_SOURCE_CONTRAST_GATE, backend.DEFAULT_MIN_SOURCE_TO_TARGET_RANGE_RATIO)
-        keep = np.ones(core_base.shape[1], dtype=bool)
+        costs = np.full(len(local), np.inf, dtype=np.float32)
+        multi = (height-patch+1)*(width-patch+1) > 1
+        dy, dx = int(ys.min()), int(xs.min())
+        bounds = dy-2, int(ys.max())+patch+2, dx-2, int(xs.max())+patch+2
         for donor in donors:
             cancel()
-            dy, dx = int(ys.min()), int(xs.min())
-            donor_region = normalized_rect(raw, int(donor),
-                (dy-2, int(ys.max())+patch+2, dx-2, int(xs.max())+patch+2), offsets[donor], saturation)
-            donor_patches = selected_patches(donor_region, ys-dy, xs-dx, q)
-            if singleton:
-                donor_patches = np.repeat(donor_patches, 2, axis=3)
-            backend.RP = lambda frame: frame
-            backend.unfold = lambda frame: donor_patches.reshape(1, q*q, -1)
-            keep[backend._process_compare_channel(0)] = False
-            del donor_region
-        keep = keep[:len(local)]
+            region = normalized_rect(raw, int(donor), bounds, offsets[donor], saturation)
+            donor_patches = selected_patches(region, ys-dy, xs-dx, q)
+            donor_flat = donor_patches[0, 2:-2, 2:-2].reshape(patch*patch, -1)
+            matches = np.flatnonzero(backend._donor_gate(base_flat, donor_flat, minimum, support))
+            if matches.size:
+                columns = np.repeat(matches, 2) if multi and matches.size == 1 else matches
+                values = backend._donor_difference(
+                    np.ascontiguousarray(base_flat[:, columns]),
+                    np.ascontiguousarray(donor_flat[:, columns]), minimum[columns],
+                    np.ascontiguousarray(weights[:, columns]))
+                costs[matches] = np.fmin(costs[matches], values[:matches.size])
+        keep = np.ones(len(local), dtype=bool)
+        active = np.flatnonzero(np.isfinite(costs))
+        if active.size:
+            cancel()
+            masks = reflection_masks(ys[active], xs[active], height, width, q)
+            patches = np.ascontiguousarray(base_patches[:, :, :, active])
+            domino = np.empty((patch, patch, len(active)), dtype=np.float32)
+            ids = global_indices[active]
+            if pool is None:
+                backend.base2d, backend.rf = patches, masks
+                for index, patch_id in enumerate(ids):
+                    cancel()
+                    set_patch_random(seed, channel, int(patch_id), rng)
+                    _, new_patch = backend._solve_one_plane(index, rng)
+                    domino[:, :, index] = new_patch[1:-1, 1:-1]
+            else:
+                tasks = ((index, patches[0, :, :, index].copy(), masks[:, :, :, index].copy(),
+                          seed(channel, int(patch_id)) if callable(seed) else patch_seed(seed, channel, int(patch_id)))
+                         for index, patch_id in enumerate(ids))
+                for index, new_patch in pool.map(_solve_worker, tasks, chunksize=1):
+                    cancel()
+                    domino[:, :, index] = new_patch[1:-1, 1:-1]
+            base_metric = np.ascontiguousarray(base_flat[:, active])
+            domino_metric = domino.reshape(patch*patch, -1)
+            if multi and active.size == 1:
+                base_metric = np.repeat(base_metric, 2, axis=1)
+                domino_metric = np.repeat(domino_metric, 2, axis=1)
+            difference = target_statistics(backend, base_metric, domino_metric)[0][:len(active)]
+            threshold = difference * backend.dropout_tolerance if backend.dropout_robust else difference
+            keep[active] = ~(costs[active] < threshold)
         removed_total += int((~keep).sum())
         # Add only the part overlapping this output core. For each output pixel,
         # the original global row-major addition order is exactly preserved.
@@ -918,31 +1350,29 @@ def validate_manifest(value):
 def process_manifest(path, tile_size=None, batch_size=None, seed=None,
                      memory_budget_mb=None, cancel_event=None):
     """Process every target selected by a matrix row; return published paths."""
+    seed = int(seed) if seed is not None else int(np.random.SeedSequence().generate_state(1)[0])
+    if seed < 0:
+        raise ValueError("Seed must be nonnegative.")
     cancel = CancelCheck(cancel_event)
     progress = Progress(cancel)
+    try:
+        return _process_manifest(path, tile_size, batch_size, seed, memory_budget_mb,
+                                 cancel, progress, allow_native=True)
+    except NativeUnavailable:
+        pass
+    cancel()
+    return _process_manifest(path, tile_size, batch_size, seed, memory_budget_mb,
+                             cancel, progress, allow_native=False)
+
+
+def _process_manifest(path, tile_size, batch_size, seed, memory_budget_mb,
+                      cancel, progress, allow_native):
     progress.emit("initializing", 0, 1, 0, "Preparing the image for processing.")
     manifest = validate_manifest(json.loads(Path(path).read_text(encoding="utf-8")))
     dtype = np.dtype(manifest["dtype"])
     channels, height, width = manifest["shape"]
     patch = int(manifest.get("patch_size", 24))
     budget = manifest.get("memory_budget_mb", 0) if memory_budget_mb is None else memory_budget_mb
-    plan = plan_memory(manifest["shape"], dtype, patch, manifest.get("workers", 1),
-                       budget, tile_size, batch_size)
-    seed = int(seed) if seed is not None else int(np.random.SeedSequence().generate_state(1)[0])
-    if seed < 0:
-        raise ValueError("Seed must be nonnegative.")
-    # Routine planning details belong in the structured completion report.
-    # Plain stdout is surfaced as a diagnostic log by Fiji, opening its Log window.
-    selection = load_selection(Path(manifest["csv_path"]), channels, True)
-    donors_by_channel = []
-    for channel in range(channels):
-        donors = np.flatnonzero(np.isclose(np.abs(selection[channel]), 1, atol=1e-6))
-        donors_by_channel.append(donors[donors != channel])
-    targets = manifest.get("target_channels", [c for c in range(channels) if len(donors_by_channel[c])])
-    processing_targets = [c for c in targets if len(donors_by_channel[c])]
-    write_input_copy = manifest.get("write_input_copy", True)
-    publish_csv = manifest.get("publish_csv", True)
-    output_planes = channels * (2 if write_input_copy else 1) + len(targets)
     output_dir = Path(manifest["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
     scratch_dir = Path(manifest.get("scratch_dir", Path(path).resolve().parent)).expanduser()
@@ -954,6 +1384,22 @@ def process_manifest(path, tile_size=None, batch_size=None, seed=None,
     cancel.cancel_path = Path(manifest.get("cancel_path", scratch_dir/"cancel.requested"))
     recover_publication(scratch_dir)
     cancel()
+    # Routine planning details belong in the structured completion report.
+    # Plain stdout is surfaced as a diagnostic log by Fiji, opening its Log window.
+    selection = load_selection(Path(manifest["csv_path"]), channels, True)
+    donors_by_channel = []
+    for channel in range(channels):
+        donors = np.flatnonzero(np.isclose(np.abs(selection[channel]), 1, atol=1e-6))
+        donors_by_channel.append(donors[donors != channel])
+    targets = manifest.get("target_channels", [c for c in range(channels) if len(donors_by_channel[c])])
+    processing_targets = [c for c in targets if len(donors_by_channel[c])]
+    max_donors = max((len(donors_by_channel[c]) for c in processing_targets), default=0)
+    device_bytes = native_device_bytes(patch, cancel) if allow_native and max_donors else None
+    plan = plan_memory(manifest["shape"], dtype, patch, manifest.get("workers", 1),
+                       budget, tile_size, batch_size, device_bytes=device_bytes, donor_count=max_donors)
+    write_input_copy = manifest.get("write_input_copy", True)
+    publish_csv = manifest.get("publish_csv", True)
+    output_planes = channels * (2 if write_input_copy else 1) + len(targets)
     input_size = channels*height*width*dtype.itemsize
     extra_disk = (input_size + 5*height*width
                   + tiff_storage_estimate(height, width, output_planes, dtype)
@@ -989,7 +1435,12 @@ def process_manifest(path, tile_size=None, batch_size=None, seed=None,
                     offsets[channel] = max(0, -np.float32(minimum[channel]))
                 backend = load_backend(DEFAULT_BACKEND)
                 configure_graph(backend, patch)
-                if processing_targets and plan["workers"] > 1:
+                executor = None
+                if plan["engine"] == "native":
+                    executor = make_native_backend(backend, patch, raw.shape, minimum, maximum, cancel)
+                    if executor is None:
+                        raise NativeUnavailable("Native backend unavailable for this input.")
+                if executor is None and processing_targets and plan["workers"] > 1:
                     pool = cf.ProcessPoolExecutor(max_workers=plan["workers"],
                         mp_context=mp.get_context("spawn"), initializer=_init_worker,
                         initargs=(str(DEFAULT_BACKEND), patch))
@@ -1033,8 +1484,12 @@ def process_manifest(path, tile_size=None, batch_size=None, seed=None,
                                 f"Correcting channel {channel+1}/{channels}; tile {tile_index}/{tile_count}; "
                                 f"{plan['workers']} worker(s).", eta)
                         for tile_index, core in enumerate(tiles(height, width, plan["tile_size"]), 1):
-                            count, removed = process_core(backend, pool, raw, result, channel, donors,
-                                offsets, saturation, core, patch, plan["batch_size"], seed, cancel, tick)
+                            args = (raw, result, channel, donors, offsets, saturation, core,
+                                    patch, plan["batch_size"], seed, cancel, tick)
+                            if executor is None:
+                                count, removed = process_core(backend, pool, *args)
+                            else:
+                                count, removed = executor.process_core(backend, plan["workers"], *args)
                             stats["patches_processed"] += count
                             stats["removed_patch_visits"] += removed
                         if sat_count:
@@ -1043,7 +1498,17 @@ def process_manifest(path, tile_size=None, batch_size=None, seed=None,
                             def inpaint_tick(done, total):
                                 progress.emit("inpainting", done, total, progress.fraction,
                                               f"Restoring saturated pixels in channel {channel+1} with a global search.")
-                            stats["inpaint_method"] = inpaint_global(backend, result, saturation, plan, cancel, inpaint_tick)
+                            inpaint_plan = plan
+                            if executor is not None:
+                                inpaint_plan = plan_memory(
+                                    manifest["shape"], dtype, patch, manifest.get("workers", 1), budget,
+                                    available_bytes=plan["available_bytes"])
+                                old_room = inpaint_plan["memory_budget_bytes"] - inpaint_plan["fixed_bytes"] - 16*MIB
+                                native_room = plan["memory_budget_bytes"] - plan["fixed_bytes"] - 16*MIB
+                                if native_room < 384*width*height <= old_room:
+                                    raise NativeUnavailable("CPU memory plan required for global inpainting.")
+                            stats["inpaint_method"] = inpaint_global(
+                                backend, result, saturation, inpaint_plan, cancel, inpaint_tick)
                         for y0, y1, x0, x1 in tiles(height, width, io_tile):
                             array = result.read(0, y0, y1, x0, x1)
                             array = restore_dtype(array, dtype, offsets[channel], minimum[channel], maximum[channel])

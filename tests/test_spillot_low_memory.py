@@ -535,6 +535,64 @@ class TiledSpillOTTests(unittest.TestCase):
         self.assertLessEqual(plan["estimated_peak_bytes"], plan["memory_budget_bytes"])
         self.assertLessEqual(plan["memory_budget_bytes"], 384 * 1024**2)
 
+    def test_native_planner_sizes_tiles_to_free_vram_and_sparse_batch_to_ram(self):
+        with mock.patch.object(self.backend.os, "cpu_count", return_value=40):
+            def plan(host_mib, device_mib):
+                return self.backend.plan_memory(
+                    (35, 4000, 4000), np.dtype("float32"), 24, 40,
+                    memory_budget_mb=host_mib, available_bytes=32*1024**3,
+                    device_bytes=device_mib*1024**2, donor_count=34)
+            high = plan(4096, 8192)
+            small_device = plan(4096, 130)
+            small_host = plan(384, 8192)
+            no_room = plan(4096, 32)
+        self.assertEqual(high["workers"], 40)
+        self.assertEqual(high["engine"], "native")
+        self.assertLess(small_device["tile_size"], high["tile_size"])
+        self.assertLess(small_host["workers"], high["workers"])
+        self.assertLess(small_host["batch_size"], high["batch_size"])
+        self.assertEqual(no_room["engine"], "cpu")
+        for result in (high, small_device, small_host):
+            self.assertLessEqual(result["estimated_device_bytes"], result["device_budget_bytes"])
+            self.assertLessEqual(result["estimated_peak_bytes"], result["memory_budget_bytes"])
+
+    def test_native_failure_after_one_tile_replans_without_publishing_partial_pixels(self):
+        stack = fixture(27, 29, floating=True)
+        path, manifest = self.make_manifest(stack, patch=24, name="native_retry")
+        original = self.backend
+        class FailsOnSecondTile:
+            visits = 0
+            def process_core(self, backend, workers, raw, result, channel, donors, offsets,
+                             saturation, core, patch, batch_size, seed, cancel, tick):
+                self.visits += 1
+                if self.visits == 2:
+                    raise original.NativeUnavailable("Injected device failure")
+                y0,y1,x0,x1 = core
+                result.write(0,y0,x0,np.full((y1-y0,x1-x0),-999,dtype=np.float32))
+                return 0, 0
+        fake = FailsOnSecondTile()
+        with mock.patch.object(original, "native_device_bytes", return_value=8*1024**3), \
+             mock.patch.object(original, "make_native_backend", return_value=fake):
+            result,_ = self.run_backend(path, tile_size=20, batch_size=7)
+        self.assertEqual(fake.visits, 2)
+        self.assertEqual(result["plan"]["engine"], "cpu")
+        expected = self.stock(stack, manifest)
+        np.testing.assert_array_equal(self.read_output(manifest).view(np.uint32),
+                                      expected.view(np.uint32))
+
+    def test_cpu_solves_only_patches_with_an_eligible_donor(self):
+        stack = fixture(11, 13)
+        stack[1] = 0
+        path, manifest = self.make_manifest(stack)
+        loader = self.backend.load_backend
+        def forbid_solve(path):
+            module = loader(path)
+            module._solve_one_plane = mock.Mock(side_effect=AssertionError("Ineligible patch solved"))
+            return module
+        with mock.patch.object(self.backend, "load_backend", side_effect=forbid_solve):
+            self.run_backend(path, tile_size=7, batch_size=3)
+        np.testing.assert_array_equal(self.read_output(manifest), stack)
+
     def test_auto_budget_scales_past_eight_gib_with_available_ram(self):
         plans = []
         with mock.patch.object(self.backend.os, "cpu_count", return_value=256):

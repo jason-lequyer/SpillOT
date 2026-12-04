@@ -4,7 +4,7 @@
 # 600 University Avenue, Room 1070, Toronto, ON M5G 1X5, Canada
 #
 
-import os, sys, time, platform
+import os, sys, time
 import numpy as np
 from tifffile import imread, imwrite
 from scipy.optimize import linear_sum_assignment
@@ -280,16 +280,69 @@ def _process_compare_channel(ow: int) -> np.ndarray:
 
     cur_flat = cur.reshape(N, P)
 
-    # ---------- Dropout-aware signal-based structural similarity metric ----------
-    # Match the donor patch to the target patch after per-patch minimum alignment
-    # and local donor->target brightness normalization. Unlike the previous
-    # raw-L1 metric, target-channel zeros can be treated as likely dropout/missing
-    # bleed-through rather than strong evidence of non-similarity.
+    eligible = _donor_gate(base_flat, cur_flat, base_min_nz, dropout_support_counts)
+    compdiff = _donor_difference(base_flat, cur_flat, base_min_nz, dropout_weights)
+    threshold = basediff * dropout_tolerance if dropout_robust else basediff
+    return np.flatnonzero(eligible & (compdiff < threshold))
+
+
+def _donor_gate(base_flat, cur_flat, base_min_nz, dropout_support_counts):
+    P = base_flat.shape[1]
+    enough_signal = dropout_support_counts >= int(min_signal_pixels) if dropout_robust else np.ones(P, dtype=bool)
     cur_flat_nonzero = np.where(cur_flat > 0, cur_flat, np.inf)
     cur_min_nz = cur_flat_nonzero.min(axis=0)             # (P,)
     cur_min_nz[~np.isfinite(cur_min_nz)] = 0.0
     cur_min_nz = cur_min_nz.astype(np.float32)
 
+    # Extra protection against the main false-positive mode of dropout-robust
+    # matching. Because target-channel zeros are deliberately weak evidence,
+    # an unrelated donor object can otherwise be locally scaled to match a
+    # small target object while donor-only bright pixels are mostly ignored.
+    #
+    # The gate is asymmetric by design: it asks whether the bright core of the
+    # target patch is explained by the bright core of the selected donor patch.
+    # It does NOT require all donor-bright pixels to be present in the target,
+    # because true bleed-through can be dimmer and more incomplete than the
+    # source donor channel.
+    if dropout_robust and core_gate and (min_core_overlap > 0):
+        base_max = base_flat.max(axis=0).astype(np.float32)       # (P,)
+        cur_max  = cur_flat.max(axis=0).astype(np.float32)        # (P,)
+
+        bf = np.float32(core_fraction)
+        bf = np.minimum(np.maximum(bf, np.float32(0.0)), np.float32(1.0))
+
+        base_thr = base_min_nz + bf * np.maximum(base_max - base_min_nz, np.float32(0.0))
+        cur_thr  = cur_min_nz  + bf * np.maximum(cur_max  - cur_min_nz,  np.float32(0.0))
+
+        base_core = (base_flat > 0) & (base_flat >= base_thr.reshape(1, P))
+        cur_core  = (cur_flat  > 0) & (cur_flat  >= cur_thr.reshape(1, P))
+
+        base_core_count = base_core.sum(axis=0).astype(np.float32)
+        core_overlap_count = (base_core & cur_core).sum(axis=0).astype(np.float32)
+
+        core_overlap = core_overlap_count / np.maximum(base_core_count, np.float32(1.0))
+        core_ok = (base_core_count > 0) & (core_overlap >= min_core_overlap)
+    else:
+        core_ok = np.ones(P, dtype=bool)
+
+    # Additional source/background guard. This prevents a nearly flat or very
+    # low-contrast selected source channel from being scaled up by the local
+    # brightness normalization and then removing a much higher-contrast target
+    # patch. The check is intentionally simple and scale-free: compare raw
+    # within-patch dynamic ranges before any baseline shift or normalization.
+    if source_contrast_gate and (min_source_to_target_range_ratio > 0):
+        base_range = (base_flat.max(axis=0) - base_flat.min(axis=0)).astype(np.float32)
+        cur_range  = (cur_flat.max(axis=0)  - cur_flat.min(axis=0)).astype(np.float32)
+        contrast_ok = cur_range >= (np.float32(min_source_to_target_range_ratio) * base_range)
+    else:
+        contrast_ok = np.ones(P, dtype=bool)
+
+    return enough_signal & core_ok & contrast_ok
+
+
+def _donor_difference(base_flat, cur_flat, base_min_nz, dropout_weights):
+    N, P = base_flat.shape
+    H = W = int(patsize)
     # Root both patches to the target/base patch's smallest non-zero value.
     target = base_min_nz                                  # (P,)
 
@@ -353,65 +406,13 @@ def _process_compare_channel(ow: int) -> np.ndarray:
     # Donor-vs-target structural difference for each patch.
     if dropout_robust:
         compdiff = np.sum(dropout_weights * np.abs(base_shift - cur_norm_flat), axis=0)
-        enough_signal = dropout_support_counts >= int(min_signal_pixels)
-        threshold = basediff * dropout_tolerance
     else:
         compdiff = np.sum(np.abs(base_shift - cur_norm_flat), axis=0)
-        enough_signal = np.ones(P, dtype=bool)
-        threshold = basediff
 
-    # Extra protection against the main false-positive mode of dropout-robust
-    # matching. Because target-channel zeros are deliberately weak evidence,
-    # an unrelated donor object can otherwise be locally scaled to match a
-    # small target object while donor-only bright pixels are mostly ignored.
-    #
-    # The gate is asymmetric by design: it asks whether the bright core of the
-    # target patch is explained by the bright core of the selected donor patch.
-    # It does NOT require all donor-bright pixels to be present in the target,
-    # because true bleed-through can be dimmer and more incomplete than the
-    # source donor channel.
-    if dropout_robust and core_gate and (min_core_overlap > 0):
-        base_max = base_flat.max(axis=0).astype(np.float32)       # (P,)
-        cur_max  = cur_flat.max(axis=0).astype(np.float32)        # (P,)
+    return compdiff
 
-        bf = np.float32(core_fraction)
-        bf = np.minimum(np.maximum(bf, np.float32(0.0)), np.float32(1.0))
-
-        base_thr = base_min_nz + bf * np.maximum(base_max - base_min_nz, np.float32(0.0))
-        cur_thr  = cur_min_nz  + bf * np.maximum(cur_max  - cur_min_nz,  np.float32(0.0))
-
-        base_core = (base_flat > 0) & (base_flat >= base_thr.reshape(1, P))
-        cur_core  = (cur_flat  > 0) & (cur_flat  >= cur_thr.reshape(1, P))
-
-        base_core_count = base_core.sum(axis=0).astype(np.float32)
-        core_overlap_count = (base_core & cur_core).sum(axis=0).astype(np.float32)
-
-        core_overlap = core_overlap_count / np.maximum(base_core_count, np.float32(1.0))
-        core_ok = (base_core_count > 0) & (core_overlap >= min_core_overlap)
-    else:
-        core_ok = np.ones(P, dtype=bool)
-
-    # Additional source/background guard. This prevents a nearly flat or very
-    # low-contrast selected source channel from being scaled up by the local
-    # brightness normalization and then removing a much higher-contrast target
-    # patch. The check is intentionally simple and scale-free: compare raw
-    # within-patch dynamic ranges before any baseline shift or normalization.
-    if source_contrast_gate and (min_source_to_target_range_ratio > 0):
-        base_range = (base_flat.max(axis=0) - base_flat.min(axis=0)).astype(np.float32)
-        cur_range  = (cur_flat.max(axis=0)  - cur_flat.min(axis=0)).astype(np.float32)
-        contrast_ok = cur_range >= (np.float32(min_source_to_target_range_ratio) * base_range)
-    else:
-        contrast_ok = np.ones(P, dtype=bool)
-
-    # Manual subtraction supplies the direction. Therefore there is no
-    # local-extrema or brighter/darker true-signal tie-break here: a donor
-    # patch is removed only when it is structurally close enough to the target
-    # under the target's own domino-derived tolerance, and, in dropout mode,
-    # when the selected donor also explains the target's bright core.
-    whurdif = np.where(enough_signal & core_ok & contrast_ok & (compdiff < threshold))[0]
-    return whurdif
-
-def _solve_one_plane(hj: int):
+def _solve_one_plane(hj: int, rng=None):
+    rng = np.random if rng is None else rng
     curpat = _clone(base2d[0, :, :, hj])
     curpat = _repeat(curpat, patsize+4, patsize+4, 1, 1)
 
@@ -455,10 +456,10 @@ def _solve_one_plane(hj: int):
     curcost[lef_idx] += lefmax + lefmin + lefnd + lefrd
     curcost[rit_idx] += ritmax + ritmin + ritnd + ritrd
 
-    curcost[top_idx] += (np.random.rand(curcost[top_idx].shape[0]) / 10).astype(np.float32)
-    curcost[bot_idx] += (np.random.rand(curcost[bot_idx].shape[0]) / 10).astype(np.float32)
-    curcost[lef_idx] += (np.random.rand(curcost[lef_idx].shape[0]) / 10).astype(np.float32)
-    curcost[rit_idx] += (np.random.rand(curcost[rit_idx].shape[0]) / 10).astype(np.float32)
+    curcost[top_idx] += (rng.rand(curcost[top_idx].shape[0]) / 10).astype(np.float32)
+    curcost[bot_idx] += (rng.rand(curcost[bot_idx].shape[0]) / 10).astype(np.float32)
+    curcost[lef_idx] += (rng.rand(curcost[lef_idx].shape[0]) / 10).astype(np.float32)
+    curcost[rit_idx] += (rng.rand(curcost[rit_idx].shape[0]) / 10).astype(np.float32)
 
     curcost[bord_idx] = FLOAT32_MAX_4RT
 
@@ -529,493 +530,258 @@ def _inpaint_with_k_median(arr2d, sat_mask, k=10):
     - arr2d: float32 (H,W)
     - sat_mask: bool (H,W) with True where saturation was detected
     """
-    if sat_mask is None or not sat_mask.any():
+    if sat_mask is None:
         return arr2d
-
-    # Only fill those positions that (a) were saturated and (b) are zero now.
-    target_mask = sat_mask & (arr2d == 0)
-    if not target_mask.any():
+    height, width = arr2d.shape
+    rows = max(1, 65536 // width)
+    bands = range(0, height, rows)
+    donors = targets = 0
+    for y in bands:
+        mask = sat_mask[y:y+rows]
+        nonzero = arr2d[y:y+rows] != 0
+        donors += np.count_nonzero(~mask & nonzero)
+        targets += np.count_nonzero(mask & ~nonzero)
+    if not targets:
         return arr2d
-
-    # Donors: not saturated and currently non-zero
-    donors_mask = (~sat_mask) & (arr2d != 0)
-    if not donors_mask.any():
-        # Fallback: global median of non-zero pixels (if any)
+    if not donors:
         nz = arr2d[arr2d != 0]
-        fill_val = float(np.median(nz)) if nz.size else 0.0
-        arr2d[target_mask] = fill_val
+        arr2d[sat_mask & (arr2d == 0)] = np.median(nz) if nz.size else 0
         return arr2d
-
-    donors_coords = np.column_stack(np.nonzero(donors_mask))  # (N,2) -> [row, col]
-    donors_vals   = arr2d[donors_mask].astype(np.float32)
-
-    targets_coords = np.column_stack(np.nonzero(target_mask))
-    k_eff = int(min(k, donors_coords.shape[0]))
-
-    tree = cKDTree(donors_coords.astype(np.float32))
-    # Query all targets at once
-    dists, idxs = tree.query(targets_coords.astype(np.float32), k=k_eff)
-
-    if k_eff == 1:
-        fill_vals = donors_vals[idxs]
-    else:
-        fill_vals = np.median(donors_vals[idxs], axis=1)
-
-    arr2d[targets_coords[:, 0], targets_coords[:, 1]] = fill_vals.astype(arr2d.dtype, copy=False)
+    coordinates = np.empty((donors, 2), dtype=np.float64)
+    values = np.empty(donors, dtype=np.float32)
+    first = 0
+    for y in bands:
+        part = arr2d[y:y+rows]
+        yy, xx = np.nonzero(~sat_mask[y:y+rows] & (part != 0))
+        last = first + len(yy)
+        coordinates[first:last, 0] = (yy + y).astype(np.float32)
+        coordinates[first:last, 1] = xx.astype(np.float32)
+        values[first:last] = part[yy, xx]
+        first = last
+    tree = cKDTree(coordinates)
+    k_eff = int(min(k, donors))
+    for y in bands:
+        part = arr2d[y:y+rows]
+        yy, xx = np.nonzero(sat_mask[y:y+rows] & (part == 0))
+        if len(yy):
+            points = np.column_stack((yy+y, xx)).astype(np.float32)
+            indices = tree.query(points, k=k_eff)[1]
+            part[yy, xx] = values[indices] if k_eff == 1 else np.median(values[indices], axis=1)
     return arr2d
 
 
 
 # ─────────────────────────────────── main ───────────────────────────────────────
-if __name__ == "__main__":
-    import argparse
+class _ImagePlanes:
+    def __init__(self, array):
+        self.array = array
+        self.shape = array.shape
+        self.dtype = array.dtype
 
-    mp.freeze_support()
-    if mp.get_start_method(allow_none=True) is None:
-        mp.set_start_method("spawn" if platform.system() == "Windows" else "fork", force=True)
+    def read(self, channel, y0, y1, x0, x1):
+        return self.array[channel, y0:y1, x0:x1]
+
+    def write(self, channel, y0, x0, array):
+        h, w = array.shape
+        self.array[channel, y0:y0+h, x0:x0+w] = array
+
+
+class _TerminalPatchStream:
+    def __init__(self, initial_state, patch, workers, positions):
+        self.generator = np.random.RandomState()
+        self.generator.set_state(initial_state)
+        self.checkpoints = [initial_state]
+        self.draws = 4 * (patch + 2)**2
+        self.workers = workers
+        self.stride = max(256, (positions + 1023) // 1024)
+        self.advance_limit = max(1, (256 * 1024) // self.draws)
+        self.position = 0
+
+    def __call__(self, channel, global_index):
+        chunk, within = divmod(int(global_index), 2048)
+        position = (chunk // self.workers) * 2048 + within
+        checkpoint = min(position // self.stride, len(self.checkpoints) - 1)
+        if position < self.position or self.position < checkpoint * self.stride:
+            self.generator.set_state(self.checkpoints[checkpoint])
+            self.position = checkpoint * self.stride
+        while self.position < position:
+            following = min(position, self.position + self.advance_limit,
+                            (self.position // self.stride + 1) * self.stride)
+            self.generator.random_sample(self.draws * (following - self.position))
+            self.position = following
+            if following == len(self.checkpoints) * self.stride:
+                self.checkpoints.append(self.generator.get_state())
+        return self.generator.get_state()
+
+
+def _terminal_selection(path, explicit_path, channels):
+    matrix = np.zeros((channels, channels), np.float32)
+    csv_path = (os.path.abspath(os.path.expanduser(explicit_path)) if explicit_path
+                else os.path.splitext(path)[0] + ".csv")
+    try:
+        with open(csv_path, "r", encoding="utf-8", newline="") as source:
+            values = np.genfromtxt(source, delimiter=",", skip_header=1,
+                                   usecols=tuple(range(1, channels+1)))
+        values = np.atleast_2d(values).astype(np.float32, copy=False)
+        rows, cols = min(channels, values.shape[0]), min(channels, values.shape[1])
+        matrix[:rows, :cols] = values[:rows, :cols]
+        print("Using SpillOT/manual spillover CSV: {}".format(csv_path))
+    except (OSError, UnicodeError, ValueError, IndexError) as error:
+        print("SpillOT/manual spillover CSV could not be read:", csv_path, error,
+              "\nProceeding with an empty matrix.")
+    included = np.isclose(np.abs(matrix), 1.0, atol=1e-6)
+    np.fill_diagonal(included, False)
+    return included
+
+
+def _clean_terminal_image(args, memory, scratch):
+    from contextlib import ExitStack
+    from pathlib import Path
+
+    data = imread(args.image, out="memmap")
+    is_rgb = data.ndim == 3 and data.shape[-1] == 3
+    if is_rgb:
+        data = np.moveaxis(data, -1, 0)
+    if data.ndim == 2:
+        data = data[None]
+    if data.ndim != 3:
+        raise ValueError("Expected a TIFF plane, a stack of channel planes, or an RGB image.")
+    channels, height, width = data.shape
+    target = None if args.channel is None else args.channel-1
+    if target is not None and not 0 <= target < channels:
+        raise ValueError("Channel must be between 1 and {}.".format(channels))
+    selection = _terminal_selection(args.image, args.manual_csv, channels)
+    targets = list(range(channels)) if target is None else [target]
+    patch = args.patsize
+    stem = os.path.splitext(args.image)[0]
+    output_path = stem + ("_SpillOT.tif" if target is None else "_Channel_{}_SpillOT.tif".format(target+1))
+    selected = [c for c in targets if selection[c].any()]
+    source = _ImagePlanes(data)
+    cancel = lambda: None
+    tick = lambda amount: None
+    start = time.monotonic()
+    with ExitStack() as resources:
+        if selected:
+            minimum = data.min(axis=(1, 2))
+            maximum = data.max(axis=(1, 2))
+            float_minimum = minimum.astype(np.float32)
+            offsets = np.where(float_minimum < 0, -float_minimum, np.float32(0))
+            state = np.random.get_state()
+            resources.callback(np.random.set_state, state)
+            backend = memory.load_backend(Path(__file__).resolve())
+            device_bytes = memory.native_device_bytes(patch, cancel)
+            donor_count = max(int(selection[c].sum()) for c in selected)
+            def plan(available_device):
+                return memory.plan_memory(data.shape, data.dtype, patch, args.workers,
+                                          device_bytes=available_device, donor_count=donor_count,
+                                          terminal=True)
+            allocation = plan(device_bytes)
+            memory.configure_graph(backend, patch)
+            native = None
+            if allocation["engine"] == "native":
+                try:
+                    native = memory.make_native_backend(backend, patch, data.shape, minimum, maximum, cancel)
+                except memory.NativeUnavailable:
+                    pass
+                if native is None:
+                    allocation = plan(None)
+            pool = None
+            working = np.memmap(scratch/"channel.raw", dtype=np.float32, mode="w+",
+                                shape=(1, height, width))
+            resources.callback(working._mmap.close)
+            result = _ImagePlanes(working)
+        restored = np.memmap(scratch/"restored.raw", dtype=data.dtype, mode="w+",
+                             shape=(len(targets), height, width))
+        resources.callback(restored._mmap.close)
+        for index, channel in enumerate(targets):
+            print("\nSpillOT cleaning channel {}/{}".format(channel+1, channels), flush=True)
+            donors = np.flatnonzero(selection[channel])
+            if not len(donors):
+                restored[index] = data[channel]
+                continue
+            channel_start = time.monotonic()
+            saturation = None
+            sat_count = 0
+            if args.ignore_overexposed and np.issubdtype(data.dtype, np.integer):
+                saturation, sat_count = memory.make_saturation_mask(
+                    source, scratch/"saturation.raw", [channel, *donors],
+                    min(512, allocation["tile_size"]), cancel)
+                resources.callback(saturation.close)
+            while True:
+                stream = _TerminalPatchStream(state, patch, args.workers,
+                                              (height-patch+1)*(width-patch+1))
+                workers = allocation["workers"]
+                if native is None and pool is None and workers > 1:
+                    pool = resources.enter_context(cf.ProcessPoolExecutor(
+                        max_workers=workers, mp_context=mp.get_context("spawn"),
+                        initializer=memory._init_worker, initargs=(str(Path(__file__).resolve()), patch)))
+                try:
+                    for core in memory.tiles(height, width, allocation["tile_size"]):
+                        common = (source, result, channel, donors, offsets, saturation, core,
+                                  patch, allocation["batch_size"], stream, cancel, tick)
+                        if native is None:
+                            memory.process_core(backend, pool, *common)
+                        else:
+                            native.process_core(backend, workers, *common)
+                    break
+                except memory.NativeUnavailable:
+                    if native is None:
+                        raise
+                    native = None
+                    allocation = plan(None)
+            if sat_count:
+                sat_mask = np.memmap(saturation.path, dtype=np.bool_, mode="r", shape=(height, width))
+                try:
+                    _inpaint_with_k_median(working[0], sat_mask)
+                finally:
+                    sat_mask._mmap.close()
+            if saturation is not None:
+                saturation.close()
+            for y0, y1, x0, x1 in memory.tiles(height, width, allocation["tile_size"]):
+                restored[index, y0:y1, x0:x1] = memory.restore_dtype(
+                    working[0,y0:y1,x0:x1], data.dtype, offsets[channel], minimum[channel], maximum[channel])
+            print("    Done in {:.2f}s".format(time.monotonic()-channel_start), flush=True)
+        if target is None:
+            output = np.moveaxis(restored, 0, -1) if is_rgb else restored
+        else:
+            output = restored[0]
+        staged = scratch/"output.tif"
+        _safe_imwrite(staged, output, imagej=True)
+        os.replace(staged, output_path)
+    print("Saved SpillOT output -> {}".format(output_path))
+    print("=== Total runtime {:.1f}s ===".format(time.monotonic()-start))
+
+
+def _terminal_main():
+    import argparse
+    from pathlib import Path
+    import tempfile
 
     parser = argparse.ArgumentParser(
         prog=os.path.basename(sys.argv[0]),
-        description="SpillOT: structural patch-based spillover removal for TIFF stacks; optionally one channel."
-    )
+        description="SpillOT: structural patch-based spillover removal for TIFF stacks; optionally one channel.")
     parser.add_argument("image", help="Path to the input TIFF")
-    parser.add_argument("channel", nargs="?", type=int,
-                        help="1-based channel to clean with SpillOT (omit for all channels)")
+    parser.add_argument("channel", nargs="?", type=int, help="1-based channel to clean (omit for all channels)")
     parser.add_argument("-p", "--patsize", type=int, default=DEFAULT_PATSIZE,
                         help="Patch size (default: %(default)s)")
     parser.add_argument("--ignore_overexposed", action="store_true",
-                        help="If set, pixels saturated at dtype max in the base or any compared channels are zeroed before processing (per run), then inpainted afterward.")
-    parser.add_argument("--manual_csv", "--manual-csv", "--csv", dest="manual_csv", default=None,
-                        help="Optional SpillOT/manual spillover CSV. If omitted, uses <image>.csv when present; otherwise uses an empty matrix. Only entries equal to 1 or -1 are treated as remove-this-column-from-this-row; 0, blanks, NaN, and other numbers are ignored.")
+                        help="Zero saturated pixels during processing and inpaint them afterward.")
+    parser.add_argument("--manual_csv", "--manual-csv", "--csv", dest="manual_csv",
+                        help="Spillover CSV (default: <image>.csv). Missing CSVs leave channels unchanged.")
     parser.add_argument("-w", "--workers", type=int, default=1,
-                        help="Number of worker processes for patch solving/comparison (default: 1). Increase for speed on machines with enough RAM; reduce if out-of-memory errors occur.")
-
+                        help="Worker count (default: %(default)s)")
     args = parser.parse_args()
-
-    file_name = args.image
-    single_chan = (args.channel - 1) if args.channel is not None else None
-    _set_patsize(args.patsize)
-    ignore_overexposed = bool(args.ignore_overexposed)
-    requested_workers = int(args.workers)
-    if requested_workers < 1:
+    if args.workers < 1:
         parser.error("--workers must be an integer >= 1")
+    if args.patsize < 1:
+        parser.error("--patsize must be a positive integer")
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import SpillOTMemory as memory
 
-    # Hard-baked SpillOT similarity settings. These are intentionally
-    # not exposed in the Fiji launcher.
-    dropout_robust = DEFAULT_DROPOUT_ROBUST
-    dropout_zero_weight = DEFAULT_DROPOUT_ZERO_WEIGHT
-    min_signal_pixels = DEFAULT_MIN_SIGNAL_PIXELS
-    dropout_tolerance = DEFAULT_DROPOUT_TOLERANCE
-    core_gate = DEFAULT_CORE_GATE
-    core_fraction = DEFAULT_CORE_FRACTION
-    min_core_overlap = DEFAULT_MIN_CORE_OVERLAP
-    source_contrast_gate = DEFAULT_SOURCE_CONTRAST_GATE
-    min_source_to_target_range_ratio = DEFAULT_MIN_SOURCE_TO_TARGET_RANGE_RATIO
+    with tempfile.TemporaryDirectory(prefix=".spillot-", dir=Path(args.image).absolute().parent) as directory:
+        _clean_terminal_image(args, memory, Path(directory))
 
-    # argparse handles both old positional-only calls and the new optional CSV argument.
-    # Avoid reading sys.argv manually here, because optional arguments may appear before
-    # or after the image path.
 
-    # read input once
-    raw = imread(file_name)
-    swapped_rgb = False
-    if raw.shape[-1] == 3:  # RGB last -> (3,H,W)
-        raw = np.swapaxes(raw, -2, -1)
-        raw = np.swapaxes(raw, -3, -2)
-        swapped_rgb = True
-
-    # Keep an untouched copy for saturation checks and for restoring dtype/range
-    raw_orig   = raw.copy()
-    orig_dtype = raw_orig.dtype
-    orig_mins  = raw_orig.min(axis=(1, 2))  # per-channel mins
-    orig_maxs  = raw_orig.max(axis=(1, 2))  # per-channel maxs
-
-    raw_proc = raw_orig
-
-    # Proceed with processing on float32 working copy of raw_proc
-    n_chan, H, W = raw_proc.shape
-    IMG_H, IMG_W = int(H), int(W)  # immutable image-size aliases
-    inpnorm      = raw_proc.astype(np.float32)
-
-    # ---------- GLOBAL PER-CHANNEL OFFSETS (negatives only) ----------
-    # For each channel c:
-    #   If it has negatives, add -min to make min >= 0.
-    # No global "smallest nonzero" offset anymore; zeros are handled per patch.
-    chan_offset_neg = np.zeros(n_chan, dtype=np.float32)
-
-    for c in range(n_chan):
-        chan = inpnorm[c]  # view (H,W)
-        off_neg = 0.0
-
-        min_val = float(chan.min())
-        if min_val < 0.0:
-            off_neg = -min_val
-            chan = chan + off_neg  # new array
-
-        inpnorm[c] = chan
-        chan_offset_neg[c] = off_neg
-
-    chan_offset_total = chan_offset_neg.copy()
-
-    # IMPORTANT: Allocate output in the ORIGINAL dtype and shape
-    outstack = np.empty_like(raw_orig)
-
-    # manual spillover matrix (read once)
-    # CSV semantics for this runner:
-    #   - row = target channel to clean
-    #   - column = channel suspected of bleeding/spilling into that target
-    #   - value 1 or -1 => test/remove that column channel from that row channel
-    #   - value 0, blank/NaN, or any other number => ignore
-    mask_matrix = np.zeros((n_chan, n_chan), dtype=np.float32)
-    if args.manual_csv:
-        csv_path = os.path.expanduser(args.manual_csv)
-        if not os.path.isabs(csv_path):
-            csv_path = os.path.abspath(csv_path)
-    else:
-        csv_path = os.path.splitext(file_name)[0] + ".csv"
-
-    try:
-        with open(csv_path, "r", encoding="utf-8", newline="") as f:
-            loaded = np.genfromtxt(
-                f,
-                delimiter=",",
-                skip_header=1,
-                usecols=tuple(range(1, n_chan + 1)),
-            )
-
-        loaded = np.atleast_2d(loaded).astype(np.float32, copy=False)
-        loaded[np.isnan(loaded)] = 0.0
-        # Only exact SpillOT selection codes are active.  This prevents old
-        # diagnostic values or accidental numeric entries from being interpreted
-        # as channels to remove.
-        loaded = np.where(
-            np.isclose(loaded, 1.0, atol=1e-6) | np.isclose(loaded, -1.0, atol=1e-6),
-            loaded,
-            0.0
-        ).astype(np.float32, copy=False)
-
-        if loaded.shape != (n_chan, n_chan):
-            fixed = np.zeros((n_chan, n_chan), dtype=np.float32)
-            rr = min(n_chan, loaded.shape[0])
-            cc = min(n_chan, loaded.shape[1])
-            fixed[:rr, :cc] = loaded[:rr, :cc]
-            loaded = fixed
-
-        mask_matrix = loaded
-        print("Using SpillOT/manual spillover CSV: {}".format(csv_path))
-
-    except Exception as e:
-        if args.manual_csv:
-            print("SpillOT/manual spillover CSV was specified but could not be read:", csv_path, "\n", e,
-                  "\nProceeding with an empty matrix (all channels will be left unchanged unless the CSV is fixed).")
-        else:
-            print("SpillOT/manual spillover CSV not found or unusable:", e,
-                  "\nProceeding with an empty matrix (all channels will be left unchanged unless a CSV is supplied).")
-
-    chan_iter = [single_chan] if single_chan is not None else range(n_chan)
-    total_start = time.time()
-
-    if dropout_robust:
-        print("Dropout-robust similarity: ON (zero_weight={}, min_signal_pixels={}, tolerance={})".format(
-            dropout_zero_weight, min_signal_pixels, dropout_tolerance))
-        if core_gate and min_core_overlap > 0:
-            print("Bright-core overlap guard: ON (core_fraction={}, min_core_overlap={})".format(
-                core_fraction, min_core_overlap))
-        else:
-            print("Bright-core overlap guard: OFF")
-        if source_contrast_gate and min_source_to_target_range_ratio > 0:
-            print("Source-contrast guard: ON (min_source_to_target_range_ratio={})".format(
-                min_source_to_target_range_ratio))
-        else:
-            print("Source-contrast guard: OFF")
-    else:
-        print("Dropout-robust similarity: OFF (strict all-pixels L1)")
-
-    # ───────────────────────── channel loop ──────────────────────────
-    for oz in chan_iter:
-        print("\n SpillOT cleaning channel {}/{}".format(oz+1, n_chan))
-        start_time = time.time()
-
-        # working copies (float32), already globally offset to be >= 0 (except saturations)
-        base2d_f32     = _clone(inpnorm[oz:oz+1, :, :])  # (1,H,W)
-        compare3d_f32  = _clone(inpnorm)                 # (C,H,W)
-
-        # source set from the manual CSV row for this target channel.
-        # Accept both the new SpillOT convention (1) and old manual convention (-1).
-        # Ignore 0, blanks/NaN, and any other numeric values.
-        row = mask_matrix[oz] if oz < mask_matrix.shape[0] else np.zeros((n_chan,), dtype=np.float32)
-        included = np.where(np.isclose(np.abs(row), 1.0, atol=1e-6))[0]
-
-        # never use the channel itself as a source, even if the CSV is selected on the diagonal
-        included = included[included != oz]
-
-        if included.size == 0:
-            print("No source channels marked with 1 or -1 for channel {}; skipping SpillOT cleanup for this channel."
-                  .format(oz + 1))
-            outstack[oz] = raw_orig[oz]
-            continue
-
-        # union of channels to inspect for saturation for THIS run
-        check_idxs = np.unique(np.concatenate([included, np.array([oz], dtype=np.int64)]))
-
-        sat_mask = None
-        if ignore_overexposed:
-            sat_mask = _zero_overexposed_for_run(base2d_f32, compare3d_f32, raw_orig, check_idxs, verbose=True)
-
-        # shape to (B=1,C,H,W) for the downstream code
-        base2d    = _unsqueeze(base2d_f32, 0)     # (1,1,H,W)
-        compare3d = _unsqueeze(compare3d_f32, 0)  # (1,C,H,W)
-
-        # keep a copy of the current base channel for later steps
-        curcomp   = _clone(compare3d[:, oz:oz+1, :, :])
-        
-        
-
-        compare3d    = compare3d[:, included, :, :]
-
-        RP, unfold = RP_pad2, unfold_p16
-        fold   = lambda x: _fold4d(x, (H, W), (patsize, patsize))
-
-        dummy  = _ones_like(base2d)
-        base2d = RP(base2d)
-        dummy  = RP(dummy)
-
-        # reflection masks
-        rflef = _zeros_like(base2d)
-        rfrit = _zeros_like(base2d)
-        rftop = _zeros_like(base2d)
-        rfbot = _zeros_like(base2d)
-
-        rflef[0, 0, 2:-2, 1]  = 2
-        rflef[0, 0, 2:-2, 2]  = 1
-        rfrit[0, 0, 2:-2, -2] = 2
-        rfrit[0, 0, 2:-2, -3] = 1
-        rftop[0, 0, 1, 2:-2]  = 2
-        rftop[0, 0, 2, 2:-2]  = 1
-        rfbot[0, 0, -2, 2:-2] = 2
-        rfbot[0, 0, -3, 2:-2] = 1
-
-        evens = np.zeros((patsize+4, patsize+4), dtype=np.float32)
-        odds  = np.zeros_like(evens)
-        for i in range(1, evens.shape[0] - 1):
-            for j in range(1, evens.shape[1] - 1):
-                if i in (1, evens.shape[0]-2) or j in (1, evens.shape[1]-2):
-                    (evens if (i+j) % 2 == 0 else odds)[i, j] = 1
-
-        rf      = _cat([rflef, rfrit, rftop, rfbot], axis=0)
-        base2d  = unfold(base2d)
-        dummy   = unfold(dummy)
-        rf      = unfold(rf)
-
-        odds_idx  = _where(odds > 0)
-        evens_idx = _where(evens > 0)
-
-        base2d = base2d.reshape(-1, patsize+4, patsize+4, base2d.shape[-1])
-        dummy  = dummy.reshape(-1, patsize+4, patsize+4, base2d.shape[-1])
-        rf     = rf.reshape(-1, patsize+4, patsize+4, base2d.shape[-1])
-
-        dom2d  = _clone(base2d)
-
-        # shift RF masks
-        for idx in range(4):
-            tmp = _clone(rf[idx, 2:-2, 1:-1, :]) if idx < 2 else _clone(rf[idx, 1:-1, 2:-2, :])
-            rf = np.require(rf, requirements=['C', 'W'])
-            rf[idx, :, :, :] *= 0
-            if idx < 2:
-                rf[idx, 2:-2, 1:-1, :] = tmp
-            else:
-                rf[idx, 1:-1, 2:-2, :] = tmp
-
-        shp = (patsize+4, patsize+4, patsize+4, patsize+4)
-        top = np.zeros(shp, dtype=np.float32)
-        bot = np.zeros(shp, dtype=np.float32)
-        lef = np.zeros(shp, dtype=np.float32)
-        rit = np.zeros(shp, dtype=np.float32)
-        toplef = np.zeros(shp, dtype=np.float32)
-        toprit = np.zeros(shp, dtype=np.float32)
-        botlef = np.zeros(shp, dtype=np.float32)
-        botrit = np.zeros(shp, dtype=np.float32)
-        cn     = np.zeros(shp, dtype=np.float32)
-        bord   = np.zeros(shp, dtype=np.float32)
-
-        for ka in range(1, patsize+3):
-            for kb in range(1, patsize+3):
-                top   [ka, kb, ka-1, kb  ] = 1
-                bot   [ka, kb, ka+1, kb  ] = 1
-                lef   [ka, kb, ka,   kb-1] = 1
-                rit   [ka, kb, ka,   kb+1] = 1
-                toplef[ka, kb, ka-1, kb-1] = 1
-                toprit[ka, kb, ka-1, kb+1] = 1
-                botlef[ka, kb, ka+1, kb-1] = 1
-                botrit[ka, kb, ka+1, kb+1] = 1
-                cn    [ka, kb, ka,   kb  ] = 1
-                if ka in (1, patsize+2) or kb in (1, patsize+2):
-                    (bord if (ka+kb) % 2 else bord)[ka, kb][odds_idx if (ka+kb) % 2 == 0 else evens_idx] = 1
-                if ka == 1:           bord[ka, kb, ka+1, kb  ] = 1
-                if kb == 1:           bord[ka, kb, ka,   kb+1] = 1
-                if ka == patsize+2:   bord[ka, kb, ka-1, kb  ] = 1
-                if kb == patsize+2:   bord[ka, kb, ka,   kb-1] = 1
-
-        top_idx, bot_idx  = _where(top == 1), _where(bot == 1)
-        lef_idx, rit_idx  = _where(lef == 1), _where(rit == 1)
-        toplef_idx, toprit_idx = _where(toplef == 1), _where(toprit == 1)
-        botlef_idx, botrit_idx = _where(botlef == 1), _where(botrit == 1)
-        cn_idx   = _where(cn == 1)
-        bord_idx = _where(bord == 1)
-
-        N_WORKERS = max(1, min(requested_workers, int(base2d.shape[-1])))
-        print("Using {} worker process(es) for patch operations.".format(N_WORKERS))
-
-        shm_base2d, base2d = _to_shm(base2d)     # view overwrites local base2d
-        shm_rf,     rf     = _to_shm(rf)
-
-        idx_pack = (top_idx, bot_idx, lef_idx, rit_idx,
-                    toplef_idx, toprit_idx, botlef_idx, botrit_idx,
-                    bord_idx)
-
-        with cf.ProcessPoolExecutor(
-                max_workers=N_WORKERS,
-                initializer=_init_solve_pool_shm,
-                initargs=(shm_base2d.name, base2d.shape, base2d.dtype,
-                          shm_rf.name,     rf.shape,     rf.dtype,
-                          *idx_pack, int(patsize))
-        ) as pool:
-            for res_list in pool.map(_solve_chunk,
-                                     _chunks(base2d.shape[-1], 2048)):  # bigger grain
-                for hj, newpat in res_list:
-                    dom2d[0, 1:-1, 1:-1, hj] = newpat
-
-        base2d = base2d[:, 2:-2, 2:-2, :]
-        dom2d  = dom2d[:, 2:-2, 2:-2, :]
-        dummy  = dummy[:, 2:-2, 2:-2, :]
-        rf     = rf   [:, 2:-2, 2:-2, :]
-
-        # --- Per-patch difference metric with patch-wise offset (base vs dom) ---
-        base = base2d[0, :, :, :].copy()   # (patsize, patsize, P)
-        dom  = dom2d[0, :, :, :].copy()    # (patsize, patsize, P)
-
-        ph, pw, Pp = base.shape
-        Np = ph * pw
-
-        base_flat = base.reshape(Np, Pp).astype(np.float32)
-        dom_flat  = dom.reshape(Np, Pp).astype(np.float32)
-
-        # Per-patch smallest-nonzero for base and dom
-        base_flat_nonzero = np.where(base_flat > 0, base_flat, np.inf)
-        dom_flat_nonzero  = np.where(dom_flat  > 0, dom_flat,  np.inf)
-
-        base_min_nz = base_flat_nonzero.min(axis=0)              # (P,)
-        dom_min_nz  = dom_flat_nonzero.min(axis=0)               # (P,)
-        base_min_nz[~np.isfinite(base_min_nz)] = 0.0
-        dom_min_nz [~np.isfinite(dom_min_nz)]  = 0.0
-        base_min_nz = base_min_nz.astype(np.float32)
-        dom_min_nz  = dom_min_nz.astype(np.float32)
-
-        # Target minimum per patch: root both to base_min_nz
-        target_bd = base_min_nz                                  # (P,)
-
-        base_min_all_dom = base_flat.min(axis=0)                 # (P,)
-        dom_min_all      = dom_flat.min(axis=0)                  # (P,)
-
-        kB_dom = target_bd - base_min_all_dom
-        kD_dom = target_bd - dom_min_all
-
-        base_shift_dom = base_flat + kB_dom                      # (N,P)
-        dom_shift_dom  = dom_flat  + kD_dom                      # (N,P)
-
-        # basediff: target-vs-domino tolerance for each patch. In dropout-robust
-        # mode, target zeros get a small weight because they may be missing
-        # bleed-through rather than true absence of donor-like structure.
-        base_positive = base_flat > 0
-        dropout_support_counts = base_positive.sum(axis=0).astype(np.int32)
-        if dropout_robust:
-            dropout_weights = np.where(
-                base_positive,
-                np.float32(1.0),
-                np.float32(dropout_zero_weight)
-            ).astype(np.float32)
-            basediff = np.sum(dropout_weights * np.abs(base_shift_dom - dom_shift_dom), axis=0)
-        else:
-            dropout_weights = np.ones_like(base_flat, dtype=np.float32)
-            basediff = np.sum(np.abs(base_shift_dom - dom_shift_dom), axis=0)
-
-        base2d = base2d.reshape(base2d.shape[0], -1, base2d.shape[-1])
-        dom2d  = dom2d .reshape(dom2d .shape[0], -1, dom2d .shape[-1])
-        dummy  = dummy .reshape(dummy .shape[0], -1, dummy .shape[-1])
-        base2d *= 0
-        dom2d  *= 0
-
-        # ---------- rebuild current base (curcomp) and run compare masking ----------
-        curcomp = RP(curcomp)
-        curcomp = unfold(curcomp)
-        curcomp = curcomp.reshape(-1, patsize+4, patsize+4, curcomp.shape[-1])
-        curcomp = curcomp[:, 2:-2, 2:-2, :]
-        curcomp = curcomp.reshape(1, -1, curcomp.shape[-1])
-        dom2d   = _clone(curcomp)
-
-        with cf.ProcessPoolExecutor(
-                max_workers=N_WORKERS,
-                initializer=_init_compare_pool,
-                initargs=(compare3d, base_flat, basediff, int(patsize), base_min_nz,
-                          dropout_weights, dropout_support_counts,
-                          dropout_robust, dropout_zero_weight,
-                          min_signal_pixels, dropout_tolerance,
-                          core_gate, core_fraction, min_core_overlap,
-                          source_contrast_gate, min_source_to_target_range_ratio)
-        ) as pool:
-            for whurdif in pool.map(_process_compare_channel,
-                                    range(compare3d.shape[1])):
-                if whurdif.size:
-                    dom2d[:, :, whurdif] *= 0
-
-        # cleanup SHM
-        shm_base2d.close(); shm_base2d.unlink()
-        shm_rf.close();     shm_rf.unlink()
-
-        # fold using the true image size
-        dom2d  = _fold4d(dom2d, (IMG_H, IMG_W), (patsize, patsize))
-        dummy  = _fold4d(dummy, (IMG_H, IMG_W), (patsize, patsize))
-        dom2d  = dom2d / dummy  # float32, shape (1,1,H,W)
-
-        # ---- inpaint saturated pixels that remained zero ----
-        if ignore_overexposed and sat_mask is not None and sat_mask.any():
-            arr2d = dom2d[0, 0]  # (H,W) float32
-            dom2d[0, 0] = _inpaint_with_k_median(arr2d, sat_mask, k=10)
-
-        # dom2d is float32 shaped (1,1,H,W)
-        arr2d = dom2d[0, 0]  # (H,W) float32
-
-        # Undo the global per-channel negative offsets applied at the very start
-        total_off = float(chan_offset_total[oz])
-        if total_off != 0.0:
-            arr2d = arr2d - total_off
-
-        # Clip to the original channel's range, cast to original dtype
-        mn = float(orig_mins[oz]); mx = float(orig_maxs[oz])
-        arr2d = np.clip(arr2d, mn, mx)
-        if np.issubdtype(orig_dtype, np.integer):
-            info = np.iinfo(orig_dtype)
-            arr2d = np.rint(arr2d).clip(info.min, info.max).astype(orig_dtype)
-        else:
-            arr2d = arr2d.astype(orig_dtype)
-
-        # write result into outstack in ORIGINAL dtype/range
-        outstack[oz] = arr2d
-
-        print("    Done in {:.2f}s".format(time.time() - start_time))
-
-    # ───────────────────────────── save output ─────────────────────────────
-    if swapped_rgb:
-        outstack = np.swapaxes(outstack, -3, -2)
-        outstack = np.swapaxes(outstack, -2, -1)
-
-    if single_chan is None:
-        out_name = os.path.splitext(file_name)[0] + "_SpillOT.tif"
-        _safe_imwrite(out_name, outstack, imagej=True)
-        print("\nSaved full SpillOT stack -> {}".format(out_name))
-    else:
-        out_name = os.path.splitext(file_name)[0] + "_Channel_{}_SpillOT.tif".format(single_chan+1)
-        _safe_imwrite(out_name, outstack[single_chan], imagej=True)
-        print("\nSaved SpillOT channel {} -> {}".format(single_chan+1, out_name))
-
-    print("=== Total runtime {:.1f}s ===".format(time.time() - total_start))
+if __name__ == "__main__":
+    mp.freeze_support()
+    _terminal_main()
