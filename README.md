@@ -55,7 +55,7 @@ python -c "import numpy, scipy, tifffile; print('SpillOT env OK')"
 **Optional GPU acceleration** works with the same conda environment
 
 - **macOS with a Metal GPU:** Install Apple’s Command Line Tools with `xcode-select --install` if needed. SpillOT uses the system Metal framework to screen patches. [Apple installation guide](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools)
-- **Linux or Windows with an NVIDIA GPU** — Install a compatible NVIDIA driver, the CUDA Toolkit (including `nvcc`) and a host C++ compiler supported by that toolkit. Make the compiler available to the process launching SpillOT. [Linux installation guide](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/) · [Windows installation guide](https://docs.nvidia.com/cuda/cuda-installation-guide-microsoft-windows/)
+- **Linux or Windows with an NVIDIA GPU:** Install a compatible NVIDIA driver, the CUDA Toolkit (including `nvcc`) and a host C++ compiler supported by that toolkit. Make the compiler available to the process launching SpillOT. [Linux installation guide](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/) · [Windows installation guide](https://docs.nvidia.com/cuda/cuda-installation-guide-microsoft-windows/)
 
 ### 3) Install the SpillOT Fiji plugin
 
